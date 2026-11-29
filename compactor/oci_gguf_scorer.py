@@ -54,11 +54,19 @@ class OCIGGUFScorer:
         self._is_loaded = False
         self._available = False
 
+    def _model_file_exists(self) -> bool:
+        if not self.model_path:
+            return False
+        try:
+            return Path(self.model_path).exists()
+        except OSError:
+            return False
+
     def is_available(self) -> bool:
         """Verifica si llama_cpp y el archivo de modelo están disponibles."""
         if self._available:
             return True
-        if not self.model_path or not Path(self.model_path).exists():
+        if not self._model_file_exists():
             return False
         return importlib.util.find_spec("llama_cpp") is not None
 
@@ -66,7 +74,7 @@ class OCIGGUFScorer:
         if self._is_loaded:
             return True
 
-        if not self.model_path or not Path(self.model_path).exists():
+        if not self._model_file_exists():
             return False
 
         try:
