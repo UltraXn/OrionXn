@@ -1,0 +1,20 @@
+{
+  "_nota": "Respuesta simulada de Tavily (include_domains linkedin.com). Nombres y empresas ficticios.",
+  "results": [
+    {
+      "url": "https://www.linkedin.com/posts/ana-ejemplo_hiring-fullstack-activity-7385000000000000000-AbCd",
+      "title": "Ana Ejemplo on LinkedIn: We're hiring a Senior Full Stack Engineer (remote, LATAM) | 12 comments",
+      "content": "We're hiring a Senior Full Stack Engineer to join Acme Labs. Remote across LATAM. Stack: Next.js, TypeScript, FastAPI, PostgreSQL. Apply: https://boards.greenhouse.io/acmelabs/jobs/123 #hiring #fullstack"
+    },
+    {
+      "url": "https://www.linkedin.com/posts/juan-ejemplo_viernes-activity-7385000000000000001-XyZw",
+      "title": "Juan Ejemplo on LinkedIn: Feliz viernes",
+      "content": "Gran semana con el equipo, gracias a todos."
+    },
+    {
+      "url": "https://www.linkedin.com/in/reclutador-ejemplo",
+      "title": "Reclutador Ejemplo - IT Recruiter",
+      "content": "Hiring developers across LATAM."
+    }
+  ]
+}

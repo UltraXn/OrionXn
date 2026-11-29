@@ -1,0 +1,182 @@
+version: '3.8'
+
+networks:
+  orionxn_network:
+    driver: bridge
+
+services:
+  # =========================================================================
+  # 1. Gateway OmniRoute (Gestión y Balanceo de Cuentas Gemini CLI / Cloud)
+  # =========================================================================
+  omniroute:
+    image: diegosouzapw/omniroute:latest
+    container_name: orionxn_omniroute
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - orionxn_network
+    ports:
+      # Vinculado estrictamente a localhost (127.0.0.1) para evitar exposición pública
+      - "127.0.0.1:20128:20128"
+    volumes:
+      - ./omniroute_data:/app/data
+    environment:
+      - HOST=0.0.0.0
+      - HOSTNAME=0.0.0.0
+      - PORT=20128
+      - NODE_ENV=production
+      - REQUIRE_API_KEY=false
+      - FETCH_KEEPALIVE_TIMEOUT_MS=2000
+      - FETCH_CONNECT_TIMEOUT_MS=5000
+      - OMNIROUTE_MEMORY_MB=2048
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:20128/', r => process.exit(r.statusCode < 500 ? 0 : 1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 3072M
+        reservations:
+          cpus: '0.2'
+          memory: 512M
+
+  # =========================================================================
+  # 2. OrionXn Bot (Discord, Streaming, Memoria Vectorial, DLP & DMS)
+  # =========================================================================
+  orionxn-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: orionxn_bot
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - orionxn_network
+    ports:
+      # API Gateway REST para consultas externas (AGY, Termux vía túnel seguro)
+      - "127.0.0.1:5050:5050"
+    depends_on:
+      - omniroute
+    env_file:
+      - .env
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - ./:/opt/orionxn
+      - ./Vault:/app/Vault
+      - ./Vault:/root/Vault
+      - ./data:/app/data
+      - ./data:/root/data
+      - ./backups_brain:/app/backups_brain
+      - ./backups_brain:/root/backups_brain
+      - ./.env:/app/.env:ro
+      - ./.env:/opt/orionxn/.env:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - VAULT_DIR=/app/Vault
+      - DATA_DIR=/app/data
+      - PRIMARY_PROVIDER=omniroute
+      - PRIMARY_MODEL=antigravity/gemini-3.8-flash-tiered
+      - OMNIROUTE_BASE_URL=http://omniroute:20128/v1
+      - OMNIROUTE_API_KEY=${OMNIROUTE_API_KEY:-}
+      - FALLBACK_PROVIDERS=claude,groq,openrouter,deepseek
+      - INFERENCE_CLOUD_TIMEOUT_SECONDS=35.0
+      - INFERENCE_VISION_TIMEOUT_SECONDS=50.0
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 5120M
+        reservations:
+          cpus: '0.5'
+          memory: 1024M
+
+  # =========================================================================
+  # 3. Orion Autonomous Cloud Worker (Ejecución 24/7 en OCI)
+  # =========================================================================
+  orionxn-worker:
+    profiles: ["standalone-worker"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: orionxn_worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["python", "orion_cloud_worker.py", "--daemon"]
+    networks:
+      - orionxn_network
+    depends_on:
+      - omniroute
+    env_file:
+      - .env
+    working_dir: /app
+    volumes:
+      - ./Vault:/app/Vault
+      - ./data:/app/data
+      - ./.env:/app/.env:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - VAULT_DIR=/app/Vault
+      - DATA_DIR=/app/data
+      - PRIMARY_PROVIDER=omniroute
+      - OMNIROUTE_BASE_URL=http://omniroute:20128/v1
+      - OMNIROUTE_API_KEY=${OMNIROUTE_API_KEY:-}
+      - FALLBACK_PROVIDERS=claude,groq,openrouter,deepseek
+      - INFERENCE_CLOUD_TIMEOUT_SECONDS=35.0
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4096M
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # =========================================================================
+  # 4. Visor Web de Logs en Tiempo Real (Dozzle)
+  # =========================================================================
+  dozzle:
+    image: amir20/dozzle:latest
+    container_name: orionxn_dozzle
+    restart: unless-stopped
+    networks:
+      - orionxn_network
+    ports:
+      # Vinculado estrictamente a localhost (puerto 8888)
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./dozzle_data:/data
+    environment:
+      - DOZZLE_LEVEL=info
+      - DOZZLE_NO_ANALYTICS=true
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 128M
+        reservations:
+          cpus: '0.1'
+          memory: 32M

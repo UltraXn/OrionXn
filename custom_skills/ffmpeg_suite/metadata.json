@@ -1,0 +1,94 @@
+{
+  "name": "ffmpeg_suite",
+  "version": "1.0.0",
+  "author": "kajisho5 / OrionXn Integration",
+  "created_at": "2026-09-05T01:30:00Z",
+  "description": "Suite profesional de análisis, edición y post-producción audiovisual mediante FFmpeg (probe, cut, join, silence, loudness EBU R128, audio cleanup, captions, fit/aspect, color, check, export, scenes).",
+  "intent_keywords": [
+    "ffmpeg",
+    "video",
+    "audio",
+    "recortar",
+    "cortar",
+    "unir",
+    "join",
+    "probe",
+    "inspeccionar",
+    "lufs",
+    "normalizar",
+    "volumen",
+    "silencio",
+    "subtitulos",
+    "convertir",
+    "transcodear",
+    "aspect_ratio"
+  ],
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "description": "Operación multimedia a ejecutar",
+        "enum": [
+          "probe",
+          "cut",
+          "join",
+          "silence",
+          "loudness",
+          "audio",
+          "caption",
+          "fit",
+          "color",
+          "check",
+          "export",
+          "scenes"
+        ]
+      },
+      "input_path": {
+        "type": "string",
+        "description": "Ruta del archivo multimedia de entrada (o rutas separadas por comas para acción join)"
+      },
+      "output_path": {
+        "type": "string",
+        "description": "Ruta opcional del archivo de salida resultante (para acciones de edición/export)"
+      },
+      "start": {
+        "type": "string",
+        "description": "Marca de tiempo de inicio (ej. '00:00:10' o '15.5') para cut"
+      },
+      "end": {
+        "type": "string",
+        "description": "Marca de tiempo de fin o duración (ej. '00:00:45' o '30') para cut"
+      },
+      "transition": {
+        "type": "string",
+        "description": "Transición para join (ej. 'fade', 'dissolve', 'wipeleft', 'fadeblack', 'none')"
+      },
+      "target_lufs": {
+        "type": "number",
+        "description": "Nivel objetivo LUFS para normalización (por defecto -14.0)"
+      },
+      "aspect_ratio": {
+        "type": "string",
+        "description": "Relación de aspecto objetivo para fit (ej. '9:16', '16:9', '1:1')"
+      },
+      "accurate": {
+        "type": "boolean",
+        "description": "Si es True, realiza recorte exacto de fotogramas re-codificando en lugar de stream copy"
+      },
+      "extra_args": {
+        "type": "string",
+        "description": "Argumentos CLI adicionales en texto libre para pasar al script de ffmpeg-skill"
+      }
+    },
+    "required": [
+      "action",
+      "input_path"
+    ]
+  },
+  "permission_level": 1,
+  "safety_score": "PASS",
+  "tested_with": [
+    "pytest"
+  ]
+}

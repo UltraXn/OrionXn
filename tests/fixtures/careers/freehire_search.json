@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"public_slug": "ml-engineer-umbrella-abc123", "source": "greenhouse", "url": "https://boards.greenhouse.io/umbrella/jobs/987654",
+     "title": "Machine Learning Engineer (LLM)", "company": "Umbrella &amp; Co", "company_slug": "umbrella", "location": "Remote - LATAM",
+     "description": "- Build LLM pipelines in Python\n- Docker, Kubernetes", "skills": ["python", "llm", "docker"],
+     "work_mode": "remote", "regions": ["latam"], "countries": [], "posted_at": "2099-12-29T00:00:00Z",
+     "enrichment": {"seniority": "senior", "category": "ml_ai", "employment_type": "full_time",
+                    "salary_min": 60000, "salary_max": 84000, "salary_currency": "USD"}}
+  ],
+  "meta": {"total": 1, "limit": 30, "offset": 0}
+}

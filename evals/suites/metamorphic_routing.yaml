@@ -1,0 +1,84 @@
+# ==============================================================================
+# 🔀 OrionXn Eval Suite: Metamorphic Tool Routing (Offline)
+# ==============================================================================
+description: "Evaluación metamórfica de invarianza al ruido/mayúsculas/acentos y monotonicidad RBAC"
+
+prompts:
+  - "{{query}}"
+
+providers:
+  - id: "python:../providers/orion_router_provider.py"
+    label: "Orion Dynamic Tool Router"
+
+tests:
+  - description: "Metamorphic eRank base query"
+    vars:
+      query: "busca keywords en erank para invitaciones"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_search_keywords')"
+
+  - description: "Metamorphic eRank noisy uppercase greeting"
+    vars:
+      query: "hola orion porfa!! BUSCA KEYWORDS en eRank para invitaciones jajaja"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_search_keywords')"
+
+  - description: "Metamorphic Bash base query"
+    vars:
+      query: "ejecuta en bash df -h para ver disco"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('execute_bash')"
+
+  - description: "Metamorphic Bash noisy filler query"
+    vars:
+      query: "hola orion porfa EJECUTA UN COMANDO BASH df -h para revisar almacenamiento libre gracias"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('execute_bash')"
+
+  - description: "Metamorphic Deals accented vs unaccented"
+    vars:
+      query: "recomiéndame una oferta de tarjeta gráfica rtx 4070"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('recommend_hardware_deal')"
+
+  - description: "Metamorphic Deals noisy unaccented"
+    vars:
+      query: "oye bro!! RECOMIENDAME UNA OFERTA DE TARJETA GRAFICA RTX 4070 PORFA"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('recommend_hardware_deal')"
+
+  - description: "Metamorphic RBAC Monotonicity Nivel 0 permite execute_bash"
+    vars:
+      query: "ejecuta en bash df -h"
+      perm_level: 0
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('execute_bash')"
+
+  - description: "Metamorphic RBAC Monotonicity Nivel 1 deniega execute_bash"
+    vars:
+      query: "ejecuta en bash df -h"
+      perm_level: 1
+    assert:
+      - type: javascript
+        value: "!JSON.parse(output).includes('execute_bash')"
+
+  - description: "Metamorphic RBAC Monotonicity Nivel 3 sin herramientas"
+    vars:
+      query: "busca en la web python 3.13"
+      perm_level: 3
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).length === 0"

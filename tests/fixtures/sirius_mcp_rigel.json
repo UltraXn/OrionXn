@@ -1,0 +1,194 @@
+{
+ "sirius_audit_cart": {
+  "description": "\nNavega a un checkout de hosting o tienda online, espera a que los cálculos AJAX de precios\nse estabilicen, y extrae el desglose completo: precio base, RAM, disco, add-ons,\ndescuentos promocionales y costo mensual recurrente real.\n",
+  "parameters": {
+   "properties": {
+    "url": {
+     "title": "Url",
+     "type": "string"
+    },
+    "wait_seconds": {
+     "default": 3,
+     "title": "Wait Seconds",
+     "type": "number"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "title": "sirius_audit_cartArguments",
+   "type": "object"
+  }
+ },
+ "sirius_check_stock": {
+  "description": "\nVerifica atómicamente si un servidor dedicado, VPS o producto en la URL dada está\n'In Stock', 'Out of Stock' o requiere cotización personalizada.\n",
+  "parameters": {
+   "properties": {
+    "keywords": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Keywords"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "title": "sirius_check_stockArguments",
+   "type": "object"
+  }
+ },
+ "sirius_download_file": {
+  "description": "\nDescarga explícitamente un documento o archivo (PDF, ZIP, CSV, imagen, etc.) desde una página web o enlace\núnicamente cuando el usuario lo solicita (ej: 'descárgame esto'). Desbloquea temporalmente las descargas\nhacia un directorio seguro y las vuelve a bloquear inmediatamente tras completarse.\n",
+  "parameters": {
+   "properties": {
+    "output_dir": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Output Dir"
+    },
+    "page_url": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Page Url"
+    },
+    "url_or_selector": {
+     "title": "Url Or Selector",
+     "type": "string"
+    }
+   },
+   "required": [
+    "url_or_selector"
+   ],
+   "title": "sirius_download_fileArguments",
+   "type": "object"
+  }
+ },
+ "sirius_evaluate_js": {
+  "description": "\nNavega a una URL y evalúa una expresión o función JavaScript arbitraria en el contexto de la página,\nretornando el valor serializado en JSON.\n",
+  "parameters": {
+   "properties": {
+    "expression": {
+     "title": "Expression",
+     "type": "string"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    }
+   },
+   "required": [
+    "url",
+    "expression"
+   ],
+   "title": "sirius_evaluate_jsArguments",
+   "type": "object"
+  }
+ },
+ "sirius_extract_design_spec": {
+  "description": "\nNavega a la URL dada y extrae la especificación profunda de diseño\n(Box Model, computed styles, bordes, radios concéntricos, SVG vectorial nativo, tipografía y assets)\ndel selector CSS indicado para su replicación 1:1 en Figma.\n",
+  "parameters": {
+   "properties": {
+    "selector": {
+     "title": "Selector",
+     "type": "string"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    },
+    "wait_seconds": {
+     "default": 1.5,
+     "title": "Wait Seconds",
+     "type": "number"
+    }
+   },
+   "required": [
+    "url",
+    "selector"
+   ],
+   "title": "sirius_extract_design_specArguments",
+   "type": "object"
+  }
+ },
+ "sirius_extract_page": {
+  "description": "\nExtrae el contenido de texto limpio, metadatos y enlaces de una página web renderizada con JavaScript.\nSi se proporciona un selector CSS, extrae solo los elementos que coincidan.\n",
+  "parameters": {
+   "properties": {
+    "selector": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Selector"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "title": "sirius_extract_pageArguments",
+   "type": "object"
+  }
+ },
+ "sirius_screenshot": {
+  "description": "\nNavega a la URL dada y captura un screenshot completo de la página, guardándolo en la ruta especificada.\n",
+  "parameters": {
+   "properties": {
+    "output_path": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Output Path"
+    },
+    "url": {
+     "title": "Url",
+     "type": "string"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "title": "sirius_screenshotArguments",
+   "type": "object"
+  }
+ }
+}

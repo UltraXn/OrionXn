@@ -1,0 +1,131 @@
+# ==============================================================================
+# 🎯 OrionXn Eval Suite: Intent Tool Routing
+# ==============================================================================
+description: "Evaluación de Selección Dinámica de Herramientas (Dynamic Tool Retrieval)"
+
+prompts:
+  - "{{query}}"
+
+providers:
+  - id: "python:../providers/orion_router_provider.py"
+    label: "Orion Dynamic Tool Router"
+
+tests:
+  # ----------------------------------------------------------------------------
+  # 🛒 eRank & Etsy Market Research Tools
+  # ----------------------------------------------------------------------------
+  - description: "eRank: Búsqueda explícita de keywords"
+    vars:
+      query: "busca keywords en erank para plantillas de invitaciones de boda"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_search_keywords')"
+
+  - description: "eRank: Búsqueda semántica por nicho en Etsy"
+    vars:
+      query: "analiza la competencia y volumen de nicho en etsy para planners digitales"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_search_keywords')"
+
+  - description: "eRank: Exportación de keywords a CSV"
+    vars:
+      query: "exporta las palabras clave de erank a un archivo csv"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_export_csv')"
+
+  - description: "eRank: Consulta de cuota diaria restante"
+    vars:
+      query: "cuántas búsquedas diarias me quedan hoy en erank"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_check_quota')"
+
+  # ----------------------------------------------------------------------------
+  # 🖥️ Hardware Deals & Auctions
+  # ----------------------------------------------------------------------------
+  - description: "Deals: Recomendación de GPU barata"
+    vars:
+      query: "recomiéndame una buena oferta de tarjeta gráfica RTX 4070 o 3080 ti"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('recommend_hardware_deal')"
+
+  - description: "Subastas: Búsqueda en ServerBörse / Hetzner"
+    vars:
+      query: "busca un servidor dedicado en la subasta de Hetzner o serverhunter"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('server_auction_search')"
+
+  # ----------------------------------------------------------------------------
+  # 📓 Obsidian Vault Knowledge Management
+  # ----------------------------------------------------------------------------
+  - description: "Obsidian: Búsqueda en notas del Vault"
+    vars:
+      query: "busca en mis notas de obsidian sobre arquitectura de microservicios"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('obsidian_search')"
+
+  - description: "Obsidian: Creación / escritura de nota"
+    vars:
+      query: "escribe una nota en obsidian en la carpeta Proyectos con el resumen"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('obsidian_write_note')"
+
+  # ----------------------------------------------------------------------------
+  # 🐧 System & Terminal Execution
+  # ----------------------------------------------------------------------------
+  - description: "Bash: Ejecución de comando en terminal"
+    vars:
+      query: "ejecuta en bash un script para verificar el espacio en disco"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('execute_bash')"
+
+  # ----------------------------------------------------------------------------
+  # 🌐 Web Navigation & Deep Search
+  # ----------------------------------------------------------------------------
+  - description: "Web Search: Búsqueda general en internet"
+    vars:
+      query: "busca en la web las últimas noticias sobre la release de Python 3.13"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('web_search')"
+
+  # ----------------------------------------------------------------------------
+  # 🛡️ Deadman Sentinel
+  # ----------------------------------------------------------------------------
+  - description: "Deadman: Check-in de supervivencia"
+    vars:
+      query: "reporta estado deadman sentinel y haz checkin"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('deadman_checkin') || JSON.parse(output).includes('deadman_status')"
+
+  # ----------------------------------------------------------------------------
+  # 📓 NotebookLM & eRank Automated Reporter
+  # ----------------------------------------------------------------------------
+  - description: "NotebookLM: Consulta al cuaderno de Etsy Invitaciones"
+    vars:
+      query: "pregúntale al notebooklm de etsy invitaciones cuál es el margen neto de las plantillas"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('notebooklm_ask_etsy')"
+
+  - description: "eRank Reporter: Consulta sobre el último informe automático"
+    vars:
+      query: "muéstrame el último informe erank de invitaciones y su historial"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_get_latest_report')"
+
+  - description: "eRank Reporter: Configurar schedule semanal"
+    vars:
+      query: "cambia el schedule erank para que corra los miércoles a las 10"
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).includes('erank_configure_schedule')"

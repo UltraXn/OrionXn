@@ -1,0 +1,6 @@
+# Clippy configuration for Rust modules (in case native crates / PyO3 / WASM are added to Orion)
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 7
+type-complexity-threshold = 250
+single-char-binding-names-threshold = 4
+msrv = "1.80.0"
