@@ -40,7 +40,7 @@
     "eslint-plugin-sonarjs": "^4.2.1",
     "fast-check": "^4.11.0",
     "knip": "^6.38.0",
-    "oxlint": "^1.85.0",
+    "oxlint": "^1.95.0",
     "prettier": "^3.9.9",
     "typescript": "^5.7.3",
     "vitest": "^5.1.1"
