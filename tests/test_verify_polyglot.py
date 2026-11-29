@@ -232,7 +232,6 @@ def test_dependabot_yaml_invariants() -> None:
     entries = {(item["package-ecosystem"], item["directory"]): item["schedule"]["interval"] for item in doc["updates"]}
     assert entries == {
         ("github-actions", "/"): "weekly",
-        ("cargo", "/clients/orion-gpui"): "weekly",
         ("npm", "/apps/orion-gateway"): "weekly",
         ("npm", "/apps/orion-activity"): "weekly",
         ("npm", "/apps/orion-voice"): "weekly",
