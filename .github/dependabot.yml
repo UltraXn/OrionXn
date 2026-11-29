@@ -21,6 +21,14 @@ updates:
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
+      lint-and-test:
+        patterns:
+          - "oxlint*"
+          - "eslint*"
+          - "@typescript-eslint/*"
+          - "@next/eslint-plugin-next"
+          - "vitest"
+          - "knip"
     ignore:
       - dependency-name: "typescript"
         versions: [">= 7.0.0"]
@@ -36,6 +44,14 @@ updates:
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
+      lint-and-test:
+        patterns:
+          - "oxlint*"
+          - "eslint*"
+          - "@typescript-eslint/*"
+          - "@next/eslint-plugin-next"
+          - "vitest"
+          - "knip"
     ignore:
       - dependency-name: "typescript"
         versions: [">= 7.0.0"]
