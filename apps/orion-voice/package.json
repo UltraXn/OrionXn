@@ -20,7 +20,7 @@
     "@discord/embedded-app-sdk": "^2.5.0",
     "@iconify-json/solar": "^1.2.10",
     "@iconify/react": "^6.0.2",
-    "next": "^16.3.6",
+    "next": "^16.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
