@@ -53,9 +53,10 @@ export function detectSeason(titleText, format) {
 
 export function parseSafeScore(raw, fallback = '8.0', divisor = 1) {
   const safeFallback = typeof fallback === 'string' ? fallback : '8.0';
-  if (raw === null || raw === undefined || raw === '') return safeFallback;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return safeFallback;
+  if (raw === '') return safeFallback;
 
-  const num = typeof raw === 'number' ? raw : Number.parseFloat(String(raw));
+  const num = typeof raw === 'number' ? raw : Number.parseFloat(raw);
   if (!Number.isFinite(num) || num <= 0) return safeFallback;
 
   const safeDivisor = Number.isFinite(divisor) && divisor > 0 ? divisor : 1;
