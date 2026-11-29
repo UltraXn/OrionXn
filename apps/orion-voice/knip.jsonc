@@ -1,0 +1,22 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema-jsonc.json",
+  "project": [
+    "src/**/*.{ts,tsx,js,jsx,css}"
+  ],
+  "entry": [
+    "src/app/**/*.{ts,tsx,js,jsx}"
+  ],
+  "ignoreDependencies": [
+    "@typescript-eslint/eslint-plugin"
+  ],
+  "ignoreExportsUsedInFile": true,
+  "rules": {
+    "files": "error",
+    "dependencies": "error",
+    "unlisted": "error",
+    "unresolved": "error",
+    "exports": "off",
+    "types": "off",
+    "duplicates": "off"
+  }
+}

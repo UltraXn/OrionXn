@@ -1,0 +1,76 @@
+# Entorno y Secretos
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+env/
+venv/
+
+# Bases de datos y archivos dinámicos
+*.db
+*.sqlite
+*.sqlite3
+data/
+backups_brain/
+models/
+omniroute_data/
+*.mp3
+*.wav
+/tmp/
+
+# Scratch & test scripts temporales en raíz
+/test_*.py
+/check_*.py
+/dump_*.py
+/clean_*.py
+/sync_*.py
+!/sync_oci.py
+/sanitize_*.py
+/update_*.py
+/fix_*.py
+/find_*.py
+
+# Playwright & Screenshots
+screenshots/
+*.png
+*.pdf
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Node.js, Frontend & Build Artifacts
+node_modules/
+.next/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Tooling, Logs & Scratch
+.serena/
+*.bak*
+*.log
+sync_audit.log
+scratch/
+psychz_*.txt
+scripts/audit_results_dump.json
+.claude_tmp/
+mutants/
+.hypothesis/
+.venv_old/
+
+# Réplica del vault principal (la genera scripts/mirror_main_vault.py en cada push)
+Vault/90-Vault-Principal/

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "contact": {
+    "name": "Ada Prueba Ejemplo",
+    "file_name": "Ada_Prueba",
+    "location": {"en": "Santiago, Chile", "es": "Santiago, Chile"},
+    "phone": "+56 9 0000 0000",
+    "email": "ada@example.com",
+    "links": [{"label": "GitHub", "url": "github.com/ada-prueba"}]
+  },
+  "headline": {"en": "Full Stack Engineer", "es": "Desarrolladora Full Stack"},
+  "summary": {"en": "Builds Python and TypeScript systems.", "es": "Construye sistemas en Python y TypeScript."},
+  "skills": [
+    {"name": {"en": "Languages", "es": "Lenguajes"}, "items": ["TypeScript", "Python", "SQL"], "pending": ["Java"]},
+    {"name": {"en": "Cloud", "es": "Nube"}, "items": ["Docker", "Linux"]}
+  ],
+  "experience": [
+    {
+      "org": "Proyecto Uno",
+      "role": {"en": "Creator", "es": "Creadora"},
+      "kind": {"en": "Personal project", "es": "Proyecto propio"},
+      "location": {"en": "Remote", "es": "Remoto"},
+      "start": "2025-08",
+      "start_confirm": "¿fecha de inicio?",
+      "end": null,
+      "bullets": [
+        {"tags": ["python", "llm"], "en": "Built an LLM assistant in Python with 100+ tools.", "es": "Construí un asistente LLM en Python con más de 100 herramientas."},
+        {"tags": ["websockets"], "en": "Linked 4 nodes over WebSockets.", "es": "Conecté 4 nodos por WebSockets."},
+        {"tags": ["rag", "vector"], "en": "Implemented RAG with vector search.", "es": "Implementé RAG con búsqueda vectorial."},
+        {"tags": ["docker"], "confirm": "¿es cierto?", "en": "Ran it on Docker.", "es": "Lo corrí en Docker."},
+        {"tags": ["scraping"], "en": "Scraped 4 job boards.", "es": "Extraje ofertas de 4 portales."}
+      ]
+    }
+  ],
+  "education": [
+    {"org": "Instituto Ejemplo", "degree": {"en": "Programming", "es": "Programación"},
+     "location": {"en": "Santiago", "es": "Santiago"}, "start": "2024-03", "end": "2026",
+     "bullets": [{"en": "GPA 6.6", "es": "Promedio 6,6", "confirm": "¿real?"}]}
+  ],
+  "languages": [
+    {"name": {"en": "Spanish", "es": "Español"}, "level": {"en": "Native", "es": "Nativo"}},
+    {"name": {"en": "English", "es": "Inglés"}, "level": {"en": "?", "es": "?"}, "confirm": "nivel"}
+  ],
+  "applicant": {
+    "salary_expectation": {"value": {"en": "USD 2,500 per month", "es": "USD 2.500 al mes"}},
+    "english_level": {"value": {"en": "?", "es": "?"}, "confirm": "nivel"},
+    "timezone": {"value": {"en": "Chile (UTC-3)", "es": "Chile (UTC-3)"}}
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "job-count": 3,
+  "jobs": [
+    {"id": 101, "url": "https://remotive.com/remote-jobs/software-dev/senior-python-developer-101", "title": "Senior Python Developer",
+     "company_name": "Globex", "category": "Software Development", "tags": ["python", "django", "aws"], "job_type": "full_time",
+     "publication_date": "2099-12-30T10:00:00", "candidate_required_location": "Worldwide", "salary": "$80k - $100k",
+     "description": "<p>Python and Django.</p>"},
+    {"id": 102, "url": "https://remotive.com/remote-jobs/software-dev/backend-engineer-102", "title": "Backend Engineer (Go)",
+     "company_name": "Initech", "category": "Software Development", "tags": ["go", "python"], "job_type": "full_time",
+     "publication_date": "2099-12-30T10:00:00", "candidate_required_location": "USA Only", "salary": "",
+     "description": "<p>Go services, some Python.</p>"},
+    {"id": 103, "url": "https://remotive.com/remote-jobs/design/ui-designer-103", "title": "UI Designer",
+     "company_name": "Hooli", "category": "Design", "tags": ["figma"], "job_type": "contract",
+     "publication_date": "2099-12-30T10:00:00", "candidate_required_location": "Americas", "salary": "",
+     "description": "<p>Figma.</p>"}
+  ]
+}

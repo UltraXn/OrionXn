@@ -1,0 +1,83 @@
+name: Adversarial Testing (Polyglot PBT & Mutation)
+
+on:
+  push:
+    branches:
+      - 'main'
+      - 'master'
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python-adversarial:
+    name: Python PBT, Mutation & Offline Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 2 }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+
+      - name: Install project and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . --group dev
+
+      - name: Ruff lint on test, harness, and bot verification modules
+        run: |
+          ruff check \
+            scripts/verify_bot_diff.py \
+            scripts/verify_polyglot.py \
+            reviewer/testing \
+            tests/properties/ \
+            tests/test_verify_polyglot.py
+
+      - name: Run offline Phase 1 + Phase 2 + Phase 3 pytest suites
+        run: |
+          pytest --disable-socket -q \
+            tests/properties/ \
+            tests/test_testing_contracts.py \
+            tests/test_diff_mutation.py \
+            tests/test_adversarial_judge.py \
+            tests/test_verify_bot_diff_cli.py \
+            tests/test_evals_metamorphic_and_redteam.py \
+            tests/test_verify_polyglot.py
+
+      - name: Run offline diff mutation verification (PR diff)
+        if: github.event_name == 'pull_request'
+        run: |
+          python scripts/verify_bot_diff.py --mode full --offline --base ${{ github.event.pull_request.base.sha }}
+
+      - name: Run offline diff mutation verification (critical bot modules)
+        if: github.event_name != 'pull_request'
+        run: |
+          python scripts/verify_bot_diff.py --mode full --offline --files \
+            trading_risk_gateway.py \
+            orion_tools/security_guardrails.py \
+            orion_tools/tool_router.py \
+            api/portfolio_api.py \
+            compactor/lifecycle_rules.py \
+            compactor/engine.py \
+            reminders/store.py \
+            reminders/timeparse.py
+
+      - name: Run deterministic evals mirror tests
+        run: pytest tests/test_evals_metamorphic_and_redteam.py --disable-socket -q
+

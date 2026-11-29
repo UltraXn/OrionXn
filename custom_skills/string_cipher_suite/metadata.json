@@ -1,0 +1,44 @@
+{
+  "name": "string_cipher_suite",
+  "version": "1.0.0",
+  "author": "OrionXn AutoEvolution Engine",
+  "created_at": "2026-09-04T20:19:00Z",
+  "description": "Utilidad de cifrado, descifrado y generación de hashes criptográficos para strings (Base64, ROT13, SHA256, MD5, Hex).",
+  "intent_keywords": [
+    "cifrar",
+    "descifrar",
+    "base64",
+    "hash",
+    "sha256",
+    "md5",
+    "rot13",
+    "hex",
+    "encode",
+    "decode"
+  ],
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "description": "Operación a realizar",
+        "enum": [
+          "base64_encode",
+          "base64_decode",
+          "rot13",
+          "sha256",
+          "md5",
+          "hex_encode",
+          "hex_decode"
+        ]
+      },
+      "text": {
+        "type": "string",
+        "description": "Texto o cadena sobre la cual operar"
+      }
+    },
+    "required": ["action", "text"]
+  },
+  "safety_score": "PASS",
+  "tested_with": ["semgrep", "bandit", "pytest"]
+}

@@ -1,0 +1,62 @@
+{
+  "name": "clipper_pipeline",
+  "version": "1.0.0",
+  "author": "OrionXn Creative Engine",
+  "created_at": "2026-09-05T02:30:00Z",
+  "description": "Pipeline automatizado de post-producción audiovisual para generar clips verticales 9:16 (1080x1920) optimizados para redes sociales (TikTok, Reels, YouTube Shorts) y campañas en Clipeamos. Soporta descarga selectiva de fragmentos (yt-dlp), re-encuadre inteligente (blur_fit o crop), masterización de audio EBU R128 (-14 LUFS), poda de silencios e inyección de metadatos de cámara real Sony FX3 con purga C2PA.",
+  "intent_keywords": [
+    "clip",
+    "clipeamos",
+    "recortar video",
+    "crear clip",
+    "video vertical",
+    "tiktok",
+    "shorts",
+    "reels",
+    "podcast clip",
+    "stream clip",
+    "9:16",
+    "1080x1920",
+    "blur_fit"
+  ],
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "description": "URL del video fuente en YouTube, Twitch o enlace directo de video"
+      },
+      "start": {
+        "type": "string",
+        "description": "Marca de tiempo de inicio del fragmento (ej. '00:15:30', '1:30' o '90' en segundos)"
+      },
+      "end": {
+        "type": "string",
+        "description": "Marca de tiempo de fin del fragmento (ej. '00:16:15', '2:15' o '135' en segundos)"
+      },
+      "title": {
+        "type": "string",
+        "description": "Título o gancho para el zócalo superior del clip vertical"
+      },
+      "subtitle": {
+        "type": "string",
+        "description": "Subtítulo o texto de llamada a la acción en el tercio inferior"
+      },
+      "style": {
+        "type": "string",
+        "description": "Estilo de encuadre vertical: 'blur_fit' (fondo desenfocado + video enfrente) o 'crop' (recorte centrado)",
+        "enum": ["blur_fit", "crop"],
+        "default": "blur_fit"
+      },
+      "remove_silence": {
+        "type": "boolean",
+        "description": "Si es True, detecta y recorta pausas y silencios muertos (dead air)",
+        "default": false
+      }
+    },
+    "required": ["url", "start", "end"]
+  },
+  "permission_level": 1,
+  "safety_score": "PASS",
+  "tested_with": ["pytest"]
+}

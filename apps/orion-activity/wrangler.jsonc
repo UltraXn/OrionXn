@@ -1,0 +1,11 @@
+{
+  "name": "orion-activity",
+  "pages_build_output_dir": "dist",
+  "compatibility_date": "2024-09-23",
+  "kv_namespaces": [
+    {
+      "binding": "ORION_ROOMS",
+      "id": "8c83008a048e497089e8a0fc5f4495f5"
+    }
+  ]
+}

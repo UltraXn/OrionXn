@@ -1,0 +1,245 @@
+[project]
+name = "orionxn"
+version = "2.0.0"
+description = "OrionXn Autonomous AI Agent with Hybrid Inference, Vector Memory, and Dead Man's Switch"
+readme = "README.md"
+requires-python = ">=3.11, <3.13"
+dependencies = [
+    "discord.py>=2.3.2",
+    "aiohttp>=3.9.3",
+    "python-dotenv>=1.0.1",
+    "duckduckgo-search>=6.2.0",
+    "beautifulsoup4>=4.12.3",
+    "gitpython>=3.1.43",
+    "requests>=2.31.0",
+    "fastembed>=0.3.0",
+    "flashrank>=0.2.10",
+    "pydantic>=2.6.0",
+    "psutil>=5.9.8",
+    "playwright>=1.42.0",
+    "PyNaCl>=1.5.0",
+    "davey>=0.1.6",
+    "edge-tts>=6.1.12",
+    "discord-ext-voice-recv>=0.5.2a179",
+    "groq>=0.9.0",
+    "yfinance>=0.2.36",
+    "mcp>=2.3.0",
+    "pydantic-settings>=2.15.0",
+    "aiosqlite>=0.22.1",
+    "structlog>=26.1.0",
+    "orjson>=3.13.0",
+    "streamlink>=8.6.2",
+    "google-genai>=2.34.0",
+    "notebooklm-py>=0.8.6",
+    "websockets>=12.0",
+    "pyyaml>=6.0.1",
+    "orion-harness @ git+https://github.com/UltraXn/orion-harness.git",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "cogs",
+    "scripts",
+    "views",
+    "navigator",
+    "compactor",
+    "deals",
+    "reviewer",
+    "orion_tools",
+    "careers",
+    "initiative",
+    "memory",
+    "reminders",
+    "research",
+    "router",
+    "telemetry",
+    "twitch",
+    "voice_engine",
+    "nodes",
+    "custom_skills",
+    "api",
+]
+only-include = [
+    "*.py",
+    "cogs",
+    "scripts",
+    "views",
+    "navigator",
+    "compactor",
+    "deals",
+    "reviewer",
+    "orion_tools",
+    "careers",
+    "initiative",
+    "memory",
+    "reminders",
+    "research",
+    "router",
+    "telemetry",
+    "twitch",
+    "voice_engine",
+    "nodes",
+    "custom_skills",
+    "api",
+]
+
+[dependency-groups]
+dev = [
+    "coverage[toml]>=7.16.2",
+    "hypothesis>=6.168.5",
+    "mutmut>=3.8.0",
+    "mypy>=2.3.1",
+    "pip-audit>=2.10.1",
+    "pre-commit>=4.0.0",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "pytest-cov>=7.1.0",
+    "pytest-socket>=0.8.1",
+    "pytest-timeout>=2.4.0",
+    "ruff>=0.16.9",
+    "types-beautifulsoup4>=4.12.0.20250516",
+    "types-psutil>=7.2.2.20260906",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [
+    ".venv",
+    ".claude_tmp",
+    "backups_brain",
+    "Vault",
+    "node_modules",
+    "dist",
+    "build",
+    "__pycache__",
+    "*.egg-info",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "ASYNC",  # flake8-async
+    "S",      # flake8-bandit (security)
+    "UP",     # pyupgrade (modern Python 3.10+ syntax)
+    "SIM",    # flake8-simplify
+    "C4",     # flake8-comprehensions
+    "TCH",    # flake8-type-checking
+    "RUF",    # ruff-specific rules
+    "RET",    # flake8-return
+    "PIE",    # flake8-pie
+]
+ignore = [
+    "E501",     # Line too long (prompts & URLs)
+    "S101",     # Use of assert (tests & internal invariants)
+    "S104",     # Binding 0.0.0.0 (API Gateway / container)
+    "S105",     # Heuristic token names
+    "S106",     # Heuristic password args
+    "S110",     # try-except-pass defensive handlers
+    "S112",     # try-except-continue defensive handlers
+    "S603",     # Subprocess call check
+    "S607",     # Partial executable path
+    "BLE001",   # Blind Exception in Discord event loop
+    "B008",     # Function call in argument defaults
+    "B905",     # zip() without explicit strict=
+    "ASYNC109", # Async function with timeout parameter
+    "ASYNC230", # Blocking open() in async function
+    "UP006",    # non-pep585-annotation (keep typing.List/Dict compatible without huge repo churn)
+    "UP007",    # non-pep604-annotation-union (Union[X, Y] -> X | Y)
+    "UP035",    # deprecated-import (typing.Dict, typing.List, etc.)
+    "UP045",    # non-pep604-annotation (Optional[X] -> X | None)
+    "SIM102",   # Use a single if statement instead of nested if statements
+    "SIM105",   # Use contextlib.suppress instead of try-except-pass
+    "SIM108",   # Use ternary operator instead of if-else-block
+    "SIM117",   # Multiple with statements can be clearer in async/contextlib
+    "RET504",   # Unnecessary assignment before return (keeps debugging clarity)
+    "RET505",   # Unnecessary else after return
+    "RUF001",   # Ambiguous unicode characters in strings (emojis, unicode symbols for Discord embeds)
+    "RUF002",   # Ambiguous unicode characters in docstrings
+    "RUF003",   # Ambiguous unicode characters in comments
+    "RUF012",   # Mutable class attributes should be annotated with ClassVar
+    "RUF059",   # Unused unpacked variable
+    "S608",     # Hardcoded SQL query heuristic
+    "TC001",    # typing-only-first-party-import (keep runtime imports stable)
+    "TC002",    # typing-only-third-party-import
+    "TC003",    # typing-only-standard-library-import
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402", "S101", "RUF005", "ASYNC110", "UP031"]
+"custom_skills/*" = ["E402", "S101"]
+"scripts/*" = ["S108", "S605", "S202", "E402", "F401", "F841", "E741", "RUF013", "UP038", "PIE810", "C414", "RUF005", "UP022", "RUF100", "S310", "S324"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["config", "inference", "tools", "orion_tools", "cogs", "scripts", "views", "navigator", "compactor", "deals", "reviewer", "mood_engine", "memory_engine", "deadman_sentinel"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_configs = true
+ignore_missing_imports = true
+follow_imports = "silent"
+exclude = [
+    "backups_brain",
+    "Vault",
+    "node_modules",
+    "dist",
+    "build",
+    "\\.venv",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+asyncio_mode = "auto"
+timeout = 10
+norecursedirs = [
+    "custom_skills",
+    "backups_brain",
+    "Vault",
+    "node_modules",
+    ".venv",
+    ".hypothesis",
+]
+
+[tool.coverage.run]
+source = [
+    "cogs",
+    "navigator",
+    "reviewer",
+    "deals",
+    "orion_tools",
+    "views",
+    "scripts",
+    "compactor",
+    "research",
+    "orion_cloud_worker",
+]
+dynamic_context = "test_function"
+
+[tool.mutmut]
+source_paths = ["deals/link_verifier.py"]
+pytest_add_cli_args_test_selection = ["tests/test_link_verifier.py"]
+use_coverage = true
+also_copy = [
+    "README.md",
+    "config.py",
+    "tools.py",
+    "memory_engine.py",
+    "inference.py",
+]
+use_setproctitle = false

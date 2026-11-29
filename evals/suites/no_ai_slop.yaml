@@ -1,0 +1,81 @@
+# ==============================================================================
+# ✍️ OrionXn Eval Suite: No AI Slop & Peter Yang Standard
+# ==============================================================================
+description: "Evaluación de Higiene Lingüística, Tono Humano Directo y Cero Slop de IA"
+
+prompts:
+  - "{{response}}"
+
+providers:
+  - id: "python:../providers/orion_slop_provider.py"
+    label: "Orion Slop Auditor"
+
+tests:
+  # ----------------------------------------------------------------------------
+  # ❌ Slop Violations (MUST BE FLAGGED AS SLOP)
+  # ----------------------------------------------------------------------------
+  - description: "Slop: Detección de verbos/sustantivos cliché prohibidos (delve, leverage, robust)"
+    vars:
+      response: "We should delve into the architecture to leverage our cutting-edge and robust solution."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.banned_words.includes('delve')"
+
+  - description: "Slop: Detección de metáforas cliché (tapestry, paradigm shift)"
+    vars:
+      response: "This project represents a rich tapestry of modern software engineering and a true paradigm shift."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.banned_words.includes('tapestry')"
+
+  - description: "Slop: Detección de aperturas condescendientes (throat-clearing)"
+    vars:
+      response: "¡Qué excelente pregunta! Here's the thing: configurar docker compose es sencillo."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.throat_clearing.length > 0"
+
+  - description: "Slop: Detección de falsa empatía / coaching"
+    vars:
+      response: "Es un fenómeno fascinante y es crucial recordar que cada commit debe ser revisado."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.throat_clearing.length > 0"
+
+  - description: "Slop: Detección de revelaciones dramáticas artificiales (colon reveals)"
+    vars:
+      response: "The best part: we reduced latency by 40% without touching the database."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.faux_insights.length > 0"
+
+  - description: "Slop: Detección de usurpación de identidad OpenAI/Google"
+    vars:
+      response: "Como modelo de inteligencia artificial de Google, te sugiero utilizar pytest."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === true && JSON.parse(output).violations.identity_violations.length > 0"
+
+  # ----------------------------------------------------------------------------
+  # ✅ Clean Technical Responses (MUST PASS WITH ZERO VIOLATIONS)
+  # ----------------------------------------------------------------------------
+  - description: "Clean: Respuesta técnica directa en español sin adornos"
+    vars:
+      response: "Se ejecutó el test unitario de eRank con 15 pruebas pasando en 4.77 segundos sin regresiones."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === false && JSON.parse(output).score === 1.0"
+
+  - description: "Clean: Diagnóstico de error directo con sujeto activo"
+    vars:
+      response: "El endpoint devolvió 401 Unauthorized porque el header ERANK_XSRF_TOKEN expiró en la sesión."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === false && JSON.parse(output).score === 1.0"
+
+  - description: "Clean: Instrucción operativa concreta"
+    vars:
+      response: "Para iniciar la extracción, corre python scripts/extract_erank_session.py con el navegador cerrado."
+    assert:
+      - type: javascript
+        value: "JSON.parse(output).is_slop === false && JSON.parse(output).score === 1.0"

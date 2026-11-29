@@ -1,0 +1,50 @@
+name: 🧹 Orion De-Slop & Auto-Fix PR Droid
+
+on:
+  push:
+    branches-ignore:
+      - 'orion/**'
+      - 'dependabot/**'
+
+# Cancelar ejecuciones redundantes en commits consecutivos
+concurrency:
+  group: orion-deslop-${{ github.ref }}
+  cancel-in-progress: true
+
+# Permisos mínimos requeridos para crear ramas y abrir Pull Requests
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  audit-and-remediate:
+    name: 🛡️ De-Slop & Hardening Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 2 # Permite inspeccionar HEAD~1 vs HEAD
+
+      - name: 🐍 Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: ⚡ Run Orion De-Slop Droid
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          # Si orion_deslop_droid.py no está en este repo, se descarga la versión canónica de Orion
+          if [ ! -f "scripts/orion_deslop_droid.py" ]; then
+            echo "📥 Descargando motor canónico Orion De-Slop Droid..."
+            mkdir -p scripts
+            curl -fsSL https://raw.githubusercontent.com/orionXn/orionXn/main/scripts/orion_deslop_droid.py -o scripts/orion_deslop_droid.py || true
+          fi
+          
+          # Ejecutar auditoría y auto-remediación
+          python scripts/orion_deslop_droid.py --commit ${{ github.sha }}

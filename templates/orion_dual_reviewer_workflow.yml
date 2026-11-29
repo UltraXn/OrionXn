@@ -1,0 +1,160 @@
+name: 🛰️ Orion Sovereign Code Reviewer (Blade & Aegis)
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+# Cancelar ejecuciones redundantes en commits consecutivos
+concurrency:
+  group: orion-reviewer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Permisos requeridos para leer código y publicar dictámenes en PRs
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  orion-review:
+    name: 🛰️ Orion Sovereign Audit
+    if: github.event.sender.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 📥 Checkout Código
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: 🔍 Extraer Diff de Cambios
+        id: diff_extractor
+        run: |
+          # Mismo rango para el diff y para la lista de archivos modificados (sin borrados: no tienen contenido)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin ${{ github.base_ref }} --depth=1 || true
+            RANGE="origin/${{ github.base_ref }}...HEAD"
+            git diff "$RANGE" > /dev/null 2>&1 || RANGE="HEAD~1 HEAD"
+          else
+            RANGE="HEAD~1 HEAD"
+            git diff $RANGE > /dev/null 2>&1 || RANGE="4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD"
+          fi
+          git diff $RANGE > target.diff
+          git diff --name-only --diff-filter=d $RANGE > changed_files.txt
+
+          if [ -s target.diff ] && [ $(wc -c < target.diff) -gt 20 ]; then
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🧠 Consultar a Orion Mesh (Blade & Aegis)
+        if: steps.diff_extractor.outputs.has_diff == 'true'
+        id: orion_eval
+        env:
+          ORION_URL: ${{ secrets.ORION_AUDIT_URL }}
+          ORION_KEY: ${{ secrets.ORION_SECRET_KEY }}
+        run: |
+          python3 -c "
+          import json, os, urllib.request, sys
+
+          # Endpoint soberano a través de Cloudflare Edge Gateway
+          url = os.environ.get('ORION_URL', 'https://orion.ultraxn.workers.dev/api/github/audit').strip()
+          key = os.environ.get('ORION_KEY', '').strip()
+
+          if not key:
+              print('⚠️ Secret ORION_SECRET_KEY no configurado en GitHub Secrets. Omitiendo auditoría.')
+              sys.exit(0)
+
+          diff_content = open('target.diff', 'r', errors='ignore').read()[:40000]
+
+          # Contenido post-cambio de los archivos modificados: sin esto Orion revisa sobre un workspace vacío
+          # (sin AST, sin ventanas de contexto, verificador escéptico sin código). El body total debe quedar
+          # bajo el client_max_size de aiohttp (1 MiB) del endpoint.
+          MAX_FILE_BYTES, MAX_TOTAL_BYTES = 100_000, 600_000
+          files, total = {}, 0
+          for path in open('changed_files.txt', encoding='utf-8').read().splitlines():
+              try:
+                  raw = open(path, 'rb').read()
+              except OSError:
+                  continue
+              if b'\0' in raw[:8000] or len(raw) > MAX_FILE_BYTES or total + len(raw) > MAX_TOTAL_BYTES:
+                  continue  # binario, demasiado grande o presupuesto agotado: se revisa solo por diff
+              try:
+                  files[path] = raw.decode('utf-8')
+              except UnicodeDecodeError:
+                  continue
+              total += len(raw)
+          print(f'📦 Archivos adjuntos: {len(files)} ({total} bytes)')
+
+          is_pr = '${{ github.event_name }}' == 'pull_request'
+          pr_num = int('${{ github.event.pull_request.number }}') if is_pr else None
+          pr_url = '${{ github.event.pull_request.html_url }}' if is_pr else ''
+
+          payload = {
+              'repo': '${{ github.repository }}',
+              'commit_sha': '${{ github.sha }}',
+              'branch': '${{ github.ref_name }}',
+              'author': '${{ github.actor }}',
+              'diff': diff_content,
+              'files': files,
+              'pr_number': pr_num,
+              'pr_url': pr_url
+          }
+
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode('utf-8'),
+              headers={
+                  'Content-Type': 'application/json',
+                  'X-Orion-Key': key,
+                  'User-Agent': 'OrionMesh/1.0'
+              }
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=180) as resp:
+                  res = json.loads(resp.read().decode())
+                  report = res.get('markdown_report', 'Sin dictamen.')
+                  verdict = res.get('global_verdict', 'PASS')
+
+                  print('\n' + '='*60)
+                  print('      DICTAMEN OFICIAL DE ORION (BLADE & AEGIS)')
+                  print('='*60 + '\n')
+                  print(report)
+                  print('\n' + '='*60)
+
+                  with open('orion_report.md', 'w') as fh:
+                      fh.write(report)
+
+                  # Si el veredicto es FAIL (ej: vulnerabilidades críticas o secretos), fallar el step
+                  if verdict == 'FAIL':
+                      print('❌ Veredicto FAIL de Orion Aegis: Bloqueando merge por seguridad.')
+                      sys.exit(1)
+
+          except urllib.error.HTTPError as e:
+              print(f'❌ Error HTTP de Orion ({e.code}): {e.read().decode()}')
+              if e.code == 404:
+                  print('⚠️ 404 Not Found: Verifica que ORION_SECRET_KEY coincida exactamente con el secret del Edge Gateway.')
+          except Exception as e:
+              print(f'❌ Error conectando con Orion Mesh: {e}')
+          "
+
+      - name: 💬 Publicar Dictamen en Pull Request
+        if: github.event_name == 'pull_request' && (success() || failure()) && hashFiles('orion_report.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = fs.readFileSync('orion_report.md', 'utf8');
+            const prNumber = context.issue.number || context.payload.pull_request.number;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: report
+            });
