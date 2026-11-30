@@ -792,3 +792,23 @@ async def test_barge_in_uses_stop_playing_without_killing_voice_recv_listener():
     assert mgr.sink.is_running is True
     assert bytes(mgr.sink.buffers[99]) == pre_roll
     mgr.sink.stop()
+
+
+def test_mutation_boundaries_voice_warn_throttle_and_resolve_cls(monkeypatch):
+    import cogs.voice as voice_mod
+
+    if voice_mod.voice_recv is not None:
+        # cogs/voice.py line 64: exact >= 15.0 boundary
+        voice_mod._LAST_DECODE_WARN_AT.clear()
+        voice_mod._LAST_DECODE_WARN_AT[999] = 100.0
+        monkeypatch.setattr(voice_mod.time, "monotonic", lambda: 115.0)
+        with patch.object(voice_mod.logger, "warning") as mock_warn:
+            voice_mod._warn_decode_throttled(999, "exact-boundary")
+        mock_warn.assert_called_once_with("exact-boundary")
+
+        # cogs/voice.py line 154: _resolve_voice_recv_cls respects raw vs mocked class
+        fake_cls = type("FakeVR", (), {})
+        with patch.object(voice_mod.voice_recv, "VoiceRecvClient", fake_cls):
+            assert voice_mod._resolve_voice_recv_cls() is fake_cls
+        with patch.object(voice_mod.voice_recv, "VoiceRecvClient", voice_mod._RAW_VOICE_RECV_CLS):
+            assert voice_mod._resolve_voice_recv_cls() is voice_mod._OrionVoiceRecvClient

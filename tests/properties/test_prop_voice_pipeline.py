@@ -346,3 +346,42 @@ def test_buffered_audio_pipe_stream_threadsafe_interleaving_no_deadlock(
         assert bytes(received) == expected
     else:
         assert expected.startswith(bytes(received))
+
+
+def test_mutation_boundaries_inference_and_orion_identity(monkeypatch):
+    import config
+    import inference
+    import orion_bot
+
+    router = inference.SemanticRouter()
+    monkeypatch.setattr(config, "PRIMARY_PROVIDER", "omniroute")
+    monkeypatch.setattr(config, "PRIMARY_MODEL", "primary-fallback-model")
+    monkeypatch.setattr(inference.engine, "primary_provider", "omniroute", raising=False)
+
+    monkeypatch.setattr(inference.engine, "active_provider_info", None, raising=False)
+    assert router.route("hola", perm_level=0)["model"] == "primary-fallback-model"
+
+    monkeypatch.setattr(
+        inference.engine,
+        "active_provider_info",
+        {"provider": "omniroute", "model": "custom-active-model"},
+        raising=False,
+    )
+    assert router.route("hola", perm_level=0)["model"] == "custom-active-model"
+
+    monkeypatch.setattr(
+        inference.engine,
+        "active_provider_info",
+        {"provider": "omniroute", "model": ""},
+        raising=False,
+    )
+    assert router.route("hola", perm_level=0)["model"] == "primary-fallback-model"
+
+    ctx_none = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=None)
+    ctx_lvl0 = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=0)
+    ctx_lvl2 = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=2)
+    ctx_other = orion_bot.resolve_user_identity_context(999999999, "Guest", perm_level=0)
+    assert "CREADOR / OWNER" in ctx_none
+    assert "CREADOR / OWNER" in ctx_lvl0
+    assert "CREADOR / OWNER" not in ctx_lvl2
+    assert "CREADOR / OWNER" not in ctx_other

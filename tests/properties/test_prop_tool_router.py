@@ -160,3 +160,29 @@ def test_voice_mode_shared_rbac_never_exposes_private_or_vault_tools(voice_mode,
             assert result is not None and len(result_names) > 0
     if not voice_mode and perm_level in (1, 2):
         assert "web_search" in filtered_names
+
+
+def test_mutation_boundaries_voice_helpers_and_tools_read(monkeypatch, tmp_path):
+    import asyncio
+    from unittest.mock import patch
+
+    import cogs.voice as voice_mod
+    import tools
+
+    if voice_mod.voice_recv is not None:
+        voice_mod._LAST_DECODE_WARN_AT.clear()
+        voice_mod._LAST_DECODE_WARN_AT[999] = 100.0
+        monkeypatch.setattr(voice_mod.time, "monotonic", lambda: 115.0)
+        with patch.object(voice_mod.logger, "warning") as mock_warn:
+            voice_mod._warn_decode_throttled(999, "exact-boundary")
+        mock_warn.assert_called_once_with("exact-boundary")
+
+        fake_cls = type("FakeVR", (), {})
+        with patch.object(voice_mod.voice_recv, "VoiceRecvClient", fake_cls):
+            assert voice_mod._resolve_voice_recv_cls() is fake_cls
+        with patch.object(voice_mod.voice_recv, "VoiceRecvClient", voice_mod._RAW_VOICE_RECV_CLS):
+            assert voice_mod._resolve_voice_recv_cls() is voice_mod._OrionVoiceRecvClient
+
+    missing = str(tmp_path / "does_not_exist.txt")
+    res_missing = asyncio.run(tools.tool_read_file(missing, permission_level=0))
+    assert "no existe" in res_missing

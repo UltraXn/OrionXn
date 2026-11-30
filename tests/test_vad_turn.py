@@ -342,3 +342,11 @@ async def test_smart_turn_caching_1_5s_cap_sink_guards_and_classic_switch():
     ):
         await cog.voice_engine.callback(cog, ctx, motor_choice)
         mock_vad_ready.assert_awaited_once()
+
+
+def test_mutation_boundary_audio_utils_sub_group_bytes():
+    from voice_engine.audio_utils import pcm_48k_stereo_to_16k_mono_float32
+
+    # len < 12 -> usable == 0 -> empty array (kills LtE->Lt on usable <= 0)
+    out = pcm_48k_stereo_to_16k_mono_float32(b"\x01\x02\x03\x04")
+    assert out.size == 0

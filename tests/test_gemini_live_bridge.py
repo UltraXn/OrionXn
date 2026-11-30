@@ -591,3 +591,22 @@ async def test_run_session_sets_v1beta_api_version(monkeypatch):
     assert http_options is not None
     assert http_options.base_url == "https://generativelanguage.googleapis.com"
     assert http_options.api_version == "v1beta"
+
+
+def test_mutation_boundaries_gemini_live_fatal_error():
+    from unittest.mock import MagicMock
+
+    class CodeOnlyError(Exception):
+        code = 403
+
+    assert bridge.is_fatal_live_error(CodeOnlyError("denied")) is True
+
+    # _notify_fatal_error with None callback is safe; with callback invokes it
+    s_none = bridge.GeminiLiveSession(api_key="k", on_fatal_error=None)
+    s_none._notify_fatal_error(RuntimeError("boom"))
+
+    cb = MagicMock()
+    s_cb = bridge.GeminiLiveSession(api_key="k", on_fatal_error=cb)
+    err = RuntimeError("fatal")
+    s_cb._notify_fatal_error(err)
+    cb.assert_called_once_with(err)

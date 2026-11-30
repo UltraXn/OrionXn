@@ -174,3 +174,39 @@ async def test_voice_ws_session_filters_whisper_phantoms():
 
     assert result is None
     fake_ws.send_json.assert_any_await({"type": "stt_status", "status": "no_speech_detected"})
+
+
+@pytest.mark.asyncio
+async def test_mutation_boundaries_api_voice_prompt_and_text_filters():
+    from cogs.api import VoiceWSSession, build_voice_system_prompt
+    from voice_engine.text_filters import build_compact_voice_system_prompt, is_meaningful_voice_transcript
+
+    # text_filters.py line 62: non-str and empty str
+    assert is_meaningful_voice_transcript(123) is False  # type: ignore[arg-type]
+    assert is_meaningful_voice_transcript("") is False
+    assert is_meaningful_voice_transcript("hola mundo") is True
+
+    # cogs/api.py lines 274, 277, 278: build_voice_system_prompt returns compact=False, is_creator=True
+    full_prompt = build_voice_system_prompt("normal", "Nero")
+    compact_prompt = build_compact_voice_system_prompt("normal", user_name="Nero", compact=True, is_creator=True)
+    guest_prompt = build_compact_voice_system_prompt("normal", user_name="Nero", compact=False, is_creator=False)
+    assert isinstance(full_prompt, str) and len(full_prompt) > 0
+    assert full_prompt != compact_prompt
+    assert full_prompt != guest_prompt
+
+    # cogs/api.py line 500: meaningful transcript returns text (kills NotRemove)
+    fake_ws = MagicMock()
+    fake_ws.send_json = AsyncMock()
+    ws_session = VoiceWSSession(
+        ws=fake_ws,
+        session_id="s2",
+        user_name="Nero",
+        preset_key="normal",
+        binary_audio_output=False,
+    )
+    with (
+        patch("cogs.api.normalize_audio_to_wav", return_value=b"R" * 1200),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="Hola Orion")),
+    ):
+        ok_text = await ws_session._transcribe_audio(b"\x00" * 2000)
+    assert ok_text == "Hola Orion"

@@ -349,3 +349,12 @@ async def test_guild_voice_manager_sequence_ordering_barge_in_legacy_and_coexist
     await mgr._teardown_voice_session(disconnect=False, stop_sink=True, cancel_worker=True)
     assert stop_count == 1
     vc.disconnect.assert_not_called()
+
+
+def test_mutation_boundary_tts_stream_write_after_finish_ignored():
+    from voice_engine.tts_stream import BufferedAudioPipeStream
+
+    pipe = BufferedAudioPipeStream()
+    pipe.finish()
+    pipe.write_chunk(b"late-bytes")
+    assert pipe.read(64) == b""

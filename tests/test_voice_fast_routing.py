@@ -800,3 +800,82 @@ async def test_shared_voice_rbac_tool_isolation_typing_and_leave(monkeypatch):
     assert "snap.png" in note_cached
     assert hist_calls == 0
     assert inspect.iscoroutinefunction(orion_bot._prepare_agent_history_and_tools)
+
+
+@pytest.mark.asyncio
+async def test_mutation_boundaries_inference_rag_and_identity(monkeypatch):
+    import config
+    import inference
+    import oci_rag_client as rag_mod
+    import orion_bot
+
+    # inference.py lines 187-189: active_provider_info None / matching provider / empty model
+    router = inference.SemanticRouter()
+    monkeypatch.setattr(config, "PRIMARY_PROVIDER", "omniroute")
+    monkeypatch.setattr(config, "PRIMARY_MODEL", "primary-fallback-model")
+    monkeypatch.setattr(inference.engine, "primary_provider", "omniroute", raising=False)
+
+    monkeypatch.setattr(inference.engine, "active_provider_info", None, raising=False)
+    r_none = router.route("hola", perm_level=0)
+    assert r_none["model"] == "primary-fallback-model"
+
+    monkeypatch.setattr(
+        inference.engine,
+        "active_provider_info",
+        {"provider": "omniroute", "model": "custom-active-model"},
+        raising=False,
+    )
+    r_match = router.route("hola", perm_level=0)
+    assert r_match["model"] == "custom-active-model"
+
+    monkeypatch.setattr(
+        inference.engine,
+        "active_provider_info",
+        {"provider": "omniroute", "model": ""},
+        raising=False,
+    )
+    r_empty = router.route("hola", perm_level=0)
+    assert r_empty["model"] == "primary-fallback-model"
+
+    # oci_rag_client.py lines 72, 107, 117
+    client = rag_mod.OCIRagClient(base_url="http://127.0.0.1:8000", api_key="k", timeout=1.0)
+    monkeypatch.setattr(rag_mod.time, "monotonic", lambda: 100.0)
+    client._open_until = 100.0
+    assert client._is_circuit_open() is False
+    client._open_until = 100.1
+    assert client._is_circuit_open() is True
+    client._open_until = 0.0
+
+    # 2 consecutive timeouts trip circuit at threshold == 2
+    class TimeoutSession:
+        def get(self, *a, **kw):
+            raise asyncio.TimeoutError()
+
+        post = get
+        delete = get
+
+    async def fake_session():
+        return TimeoutSession()
+
+    monkeypatch.setattr(rag_mod, "get_shared_http_session", fake_session)
+    assert await client.health_check() is False
+    assert client._is_circuit_open() is False
+    assert await client.health_check() is False
+    assert client._is_circuit_open() is True
+
+    # health_check requires exact status == 200
+    client._open_until = 0.0
+    monkeypatch.setattr(client, "_request_json", AsyncMock(return_value=(200, {"status": "ok"}, "")))
+    assert await client.health_check() is True
+    monkeypatch.setattr(client, "_request_json", AsyncMock(return_value=(500, {"status": "ok"}, "err")))
+    assert await client.health_check() is False
+
+    # orion_bot.py line 1098: creator identity boundary
+    ctx_none = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=None)
+    ctx_lvl0 = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=0)
+    ctx_lvl2 = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "Nero", perm_level=2)
+    ctx_other = orion_bot.resolve_user_identity_context(999999999, "Guest", perm_level=0)
+    assert "CREADOR / OWNER" in ctx_none
+    assert "CREADOR / OWNER" in ctx_lvl0
+    assert "CREADOR / OWNER" not in ctx_lvl2
+    assert "CREADOR / OWNER" not in ctx_other
