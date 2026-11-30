@@ -1847,7 +1847,7 @@ async def _get_playwright_browser(p):
         ],
     }
     chromium_path = getattr(config, "CHROMIUM_PATH", "")
-    if chromium_path and Path(chromium_path).exists():
+    if chromium_path and await asyncio.to_thread(os.path.exists, chromium_path):
         launch_kwargs["executable_path"] = chromium_path
 
     return await p.chromium.launch(**launch_kwargs)
@@ -2064,7 +2064,8 @@ async def tool_git_manager(action: str, repo_path: str = "", message: str = "", 
     if permission_level != 0:
         return "❌ ACCESO DENEGADO: Solo el Creador (Nivel 0) puede gestionar repositorios Git."
     try:
-        target = repo_path if (repo_path and Path(repo_path).exists()) else str(config.BASE_DIR)
+        repo_exists = bool(repo_path and await asyncio.to_thread(os.path.exists, repo_path))
+        target = repo_path if repo_exists else str(config.BASE_DIR)
 
         if action == "status":
             res = await asyncio.to_thread(_run_git_command, ["git", "status", "-s"], target)
@@ -2353,7 +2354,7 @@ async def tool_read_file(path: str, permission_level: int, max_lines: int = 100)
     if permission_level != 0:
         return "❌ ACCESO DENEGADO: Lectura de archivos restringida al Creador."
     try:
-        if not Path(path).exists():
+        if not await asyncio.to_thread(os.path.exists, path):
             return f"❌ El archivo '{path}' no existe."
         return await asyncio.to_thread(_sync_read_file, path, max_lines)
     except Exception as e:
@@ -3095,7 +3096,7 @@ async def tool_send_saved_media(target: str, media_name: str, comment: str = "",
                 (clean_name, f"%{clean_name}%"),
             )
             row = cur.fetchone()
-            if row and Path(row[0]).exists():
+            if row and await asyncio.to_thread(os.path.exists, row[0]):
                 file_path = row[0]
     except Exception as e:
         logger.exception("Error consultando saved_media: %s", e)
@@ -3107,7 +3108,7 @@ async def tool_send_saved_media(target: str, media_name: str, comment: str = "",
                 file_path = str(f)
                 break
 
-    if not file_path or not Path(file_path).exists():
+    if not file_path or not await asyncio.to_thread(os.path.exists, file_path):
         return f"❌ No se encontró ningún archivo multimedia guardado con el nombre '{media_name}'."
 
     return await tool_discord_send_file(target, file_path, comment=comment, permission_level=permission_level)
@@ -5432,8 +5433,9 @@ async def tool_media_clipper(
         )
         await asyncio.wait_for(proc.communicate(), timeout=45)
 
-        raw_p = Path(raw_video)
-        if not raw_p.exists() or raw_p.stat().st_size == 0:
+        raw_exists = await asyncio.to_thread(os.path.exists, raw_video)
+        raw_size = await asyncio.to_thread(os.path.getsize, raw_video) if raw_exists else 0
+        if not raw_exists or raw_size == 0:
             # Fallback a descarga directa por ffmpeg
             raw_video = url
 
@@ -5444,11 +5446,12 @@ async def tool_media_clipper(
         )
         await asyncio.wait_for(proc2.communicate(), timeout=35)
 
-        out_p = Path(out_file)
-        if not out_p.exists() or out_p.stat().st_size == 0:
+        out_exists = await asyncio.to_thread(os.path.exists, out_file)
+        out_size = await asyncio.to_thread(os.path.getsize, out_file) if out_exists else 0
+        if not out_exists or out_size == 0:
             return "❌ Falló el procesamiento multimedia con ffmpeg."
 
-        file_size_mb = out_p.stat().st_size / (1024 * 1024)
+        file_size_mb = out_size / (1024 * 1024)
         if file_size_mb > 24:
             return f"❌ El archivo procesado ({file_size_mb:.1f} MB) excede el límite de carga de Discord (25 MB)."
 
