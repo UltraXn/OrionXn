@@ -130,7 +130,9 @@ async def test_transcribe_speech_audio_sends_primed_whisper_prompt(monkeypatch):
     assert "Orión" in text
     assert len(captured_prompts) == 1
     assert "Orión" in captured_prompts[0]
-    assert "MESA 2" in captured_prompts[0]
+    assert "Nero" in captured_prompts[0]
+    assert "MESA 2" not in captured_prompts[0]
+    assert "Killu" not in captured_prompts[0]
 
 
 def test_cogs_api_imports_text_filters_without_loading_cogs_voice():

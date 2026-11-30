@@ -54,6 +54,10 @@ _WHISPER_PHANTOM_PHRASES = (
     "suscribete al canal",
     "thank you for watching",
     "amara.org",
+    "conversación en español en discord",
+    "conversacion en espanol en discord",
+    "mesa 2, la pecerita",
+    "la pecerita, twitch",
 )
 
 

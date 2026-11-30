@@ -386,6 +386,7 @@ async def test_voice_turn_span_streaming_parentage_and_worker_closure():
     bot = MagicMock()
     mgr = GuildVoiceManager(guild_id=777, bot=bot)
     mgr.voice_engine = "classic"
+    mgr.listen_mode = "continuous"
     mgr.active_text_channel = MagicMock()
     mgr.active_text_channel.send = AsyncMock()
 
@@ -493,6 +494,7 @@ async def test_voice_turn_span_closes_once_on_dedup_leave_empty_worker_abort_and
     bot = MagicMock()
     mgr = GuildVoiceManager(guild_id=888, bot=bot)
     mgr.voice_engine = "classic"
+    mgr.listen_mode = "continuous"
     mgr.active_text_channel = MagicMock()
     mgr.active_text_channel.send = AsyncMock()
 
@@ -812,3 +814,228 @@ def test_mutation_boundaries_voice_warn_throttle_and_resolve_cls(monkeypatch):
             assert voice_mod._resolve_voice_recv_cls() is fake_cls
         with patch.object(voice_mod.voice_recv, "VoiceRecvClient", voice_mod._RAW_VOICE_RECV_CLS):
             assert voice_mod._resolve_voice_recv_cls() is voice_mod._OrionVoiceRecvClient
+
+@pytest.mark.asyncio
+async def test_voice_defaults_wake_word_pause_commands_48khz_and_auto_join():
+    import io
+    import wave
+
+    import orion_bot
+    from cogs.voice import GuildVoiceManager, pcm_to_wav
+    from inference import SemanticRouter
+    from orion_tools.tool_router import retrieve_relevant_tools
+    from voice_engine.text_filters import is_meaningful_voice_transcript
+
+    # 1. Default listen_mode es wake_word
+    bot = MagicMock()
+    mgr = GuildVoiceManager(guild_id=901, bot=bot)
+    assert mgr.listen_mode == "wake_word"
+
+    # 2. Alucinación de prompt-leak filtrada
+    assert is_meaningful_voice_transcript("MESA 2, La Pecerita, Twitch, Killu.") is False
+
+    # 3. pcm_to_wav entrega 48kHz mono por defecto
+    pcm_48k = b"\x10\x00\x20\x00" * 480
+    wav_bytes, rms = pcm_to_wav(pcm_48k)
+    assert rms > 0
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getframerate() == 48000
+        assert wf.getnchannels() == 1
+
+    # 4. Ordenes de silencio/espera con wake-word abortan playback sin mandar al LLM
+    member = MagicMock(spec=discord.Member)
+    member.id = 256492108041551873
+    member.display_name = "PanNero de Uva"
+    for phrase in ("Orión, cállate", "Orión, espérame un segundo", "Orión, guarda silencio", "Orión, pausa esto"):
+        with (
+            patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+            patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value=phrase)),
+            patch.object(mgr, "_abort_audio_pipeline") as mock_abort,
+        ):
+            res = await mgr._validate_user_speech(member, pcm_48k)
+        assert res is None
+        mock_abort.assert_called_once_with(abort_reason="user_pause")
+
+    # 5. "orion conectate al canal" selecciona voice_join y escala a primary en voz
+    tools_selected = retrieve_relevant_tools("orion conectate al canal", perm_level=0)
+    assert tools_selected is not None
+    assert "voice_join" in {t["function"]["name"] for t in tools_selected}
+    assert SemanticRouter().voice_action_regex.search("orion muévete a mesa 1") is not None
+
+    # 6. Identidad del creador y entidades registradas en sala compartida conservan su RBAC real
+    id_ctx = orion_bot.resolve_user_identity_context(orion_bot.CREATOR_SNOWFLAKE_ID, "PanNero de Uva", perm_level=3)
+    assert "rol real: Nivel 0" in id_ctx
+    assert "Nivel 3 efectivo" in id_ctx
+
+    fake_identities = {
+        777001: {
+            "canonical_name": "Killu",
+            "primary_call_name": "Killu",
+            "aliases": ["KilluVT"],
+            "relation": "Amiga de confianza (Nivel 1)",
+            "directive": "Trato cercano",
+        }
+    }
+    with (
+        patch.object(orion_bot, "load_known_user_identities", return_value=fake_identities),
+        patch.object(orion_bot, "get_user_permission_level", return_value=1),
+    ):
+        compact_ctx = orion_bot.build_dynamic_context_block(
+            permission_level=3,
+            user_name="KilluBysmali",
+            user_id=777001,
+            voice_mode=True,
+            compact_voice=True,
+        )
+    assert "Killu" in compact_ctx
+    assert "RBAC real: Nivel 1" in compact_ctx
+    assert "permiso efectivo sala compartida: Nivel 3" in compact_ctx
+
+
+@pytest.mark.asyncio
+async def test_crowd_conversation_user_timer_room_followup_silence_and_selective_barge_in(monkeypatch):
+    from cogs import voice as voice_mod
+    from cogs.voice import GuildVoiceManager
+
+    now_box = [1000.0]
+    monkeypatch.setattr(voice_mod.time, "monotonic", lambda: now_box[0])
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    mgr = GuildVoiceManager(guild_id=955, bot=bot)
+    mgr.listen_mode = "wake_word"
+    mgr.active_text_channel = MagicMock()
+    mgr.active_text_channel.send = AsyncMock()
+
+    member_a = MagicMock(spec=discord.Member)
+    member_a.id = 101
+    member_a.bot = False
+    member_a.display_name = "Nero"
+    member_a.name = "nero"
+    member_a.display_avatar.url = "https://example.com/a.png"
+    member_a.voice = MagicMock()
+
+    member_b = MagicMock(spec=discord.Member)
+    member_b.id = 202
+    member_b.bot = False
+    member_b.display_name = "Killu"
+    member_b.name = "killu"
+    member_b.display_avatar.url = "https://example.com/b.png"
+    member_b.voice = MagicMock()
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_playing.return_value = False
+    vc.channel = MagicMock(members=[member_a, member_b])
+    guild = MagicMock(id=955, voice_client=vc)
+    bot.get_guild.return_value = guild
+
+    pcm = b"\x10\x00\x20\x00" * 480
+
+    # 1. Sin wake-word ni timers activos -> ignorado
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="hola qué tal")),
+    ):
+        assert await mgr._validate_user_speech(member_a, pcm) is None
+
+    # 2. Usuario A dice wake-word -> abre timer individual de 30s
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="Orión, dime el clima")),
+    ):
+        res_a1 = await mgr._validate_user_speech(member_a, pcm)
+    assert res_a1 == ("Orión, dime el clima", "dime el clima")
+    assert mgr._has_active_user_conversation(member_a.id) is True
+    assert mgr._has_active_user_conversation(member_b.id) is False
+
+    # 3. Barge-in selectivo en multitud: A puede interrumpir, B aún no
+    assert mgr._can_barge_in(member_a.id) is True
+    assert mgr._can_barge_in(member_b.id) is False
+
+    # 4. Usuario A habla sin wake-word dentro de 30s -> aceptado, pero si nombra a Killu -> ignorado (0ms)
+    now_box[0] += 10.0
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="Oye Killu, pásame el link")),
+    ):
+        assert await mgr._validate_user_speech(member_a, pcm) is None
+
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="¿y mañana también?")),
+    ):
+        res_a2 = await mgr._validate_user_speech(member_a, pcm)
+    assert res_a2 == ("¿y mañana también?", "¿y mañana también?")
+
+    # 5. Al abrir ventana de sala activa (12s), Usuario B entra como candidato con gate [SILENCE]
+    mgr._touch_user_conversation(member_a.id, open_room_window=True)
+    now_box[0] += 4.0
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="¿y el domingo?")),
+    ):
+        res_b = await mgr._validate_user_speech(member_b, pcm)
+    assert res_b == ("¿y el domingo?", "¿y el domingo?")
+    assert member_b.id in mgr._room_followup_candidates
+
+    # 5a. Si LLM responde [SILENCE] para candidato B -> no TTS, no embed, no promueve a B
+    turn_b = {
+        "speaker_display": "Killu",
+        "speaker_id": member_b.id,
+        "channel_member": member_b,
+        "effective_target_prompt": "pásame el agua",
+        "raw_transcript": "pásame el agua",
+        "embed_author_name": 'Killu: "pásame el agua"',
+        "avatar_url": member_b.display_avatar.url,
+    }
+    captured_ctx = {}
+
+    async def fake_agent_silence(**kwargs):
+        captured_ctx["recent"] = kwargs.get("recent_channel_context", "")
+        captured_ctx["on_sentence"] = kwargs.get("on_sentence")
+        return "[SILENCE]"
+
+    with (
+        patch("orion_bot.run_agent_loop", side_effect=fake_agent_silence),
+        patch.object(mgr, "enqueue_sentences", new=AsyncMock(return_value=True)) as mock_enq,
+    ):
+        status_sil = await mgr._run_voice_agent_turn(turn_b)
+    assert status_sil == "filtered"
+    assert "[MODO SALA ACTIVA]" in captured_ctx["recent"]
+    assert captured_ctx["on_sentence"] is None
+    mock_enq.assert_not_awaited()
+    mgr.active_text_channel.send.assert_not_awaited()
+    assert mgr._has_active_user_conversation(member_b.id) is False
+
+    # 5b. Si LLM responde contenido real para candidato B -> TTS + embed + B promovido con timer propio
+    mgr._room_followup_candidates.add(member_b.id)
+    with (
+        patch("orion_bot.run_agent_loop", new=AsyncMock(return_value="El domingo estará despejado.")),
+        patch.object(mgr, "enqueue_sentences", new=AsyncMock(return_value=True)) as mock_enq_ok,
+    ):
+        status_ok = await mgr._run_voice_agent_turn(turn_b)
+    assert status_ok == "handed_off"
+    mock_enq_ok.assert_awaited_once()
+    assert mgr._has_active_user_conversation(member_b.id) is True
+    assert mgr._can_barge_in(member_b.id) is True
+
+    # 6. Comando de pausa ("espérame") de B expira el timer de B sin tocar el de A
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="espérame un segundo")),
+        patch.object(mgr, "_abort_audio_pipeline") as mock_abort,
+    ):
+        assert await mgr._validate_user_speech(member_b, pcm) is None
+    mock_abort.assert_called_once_with(abort_reason="user_pause")
+    assert mgr._has_active_user_conversation(member_b.id) is False
+    assert mgr._has_active_user_conversation(member_a.id) is True
+
+    # 7. Tras expirar 30s de A, ambos vuelven a requerir wake-word
+    now_box[0] += 35.0
+    assert mgr._has_active_user_conversation(member_a.id) is False
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 800)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="sigues ahí")),
+    ):
+        assert await mgr._validate_user_speech(member_a, pcm) is None

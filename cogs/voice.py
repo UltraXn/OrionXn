@@ -263,9 +263,10 @@ def normalize_for_echo_comparison(text: str) -> str:
 # clean_text_for_tts importado desde voice_engine.text_filters (fuente única compartida)
 
 
-def pcm_to_wav(pcm_data: bytes, in_rate=48000, out_rate=16000, in_channels=2, sampwidth=2) -> Tuple[bytes, int]:
+def pcm_to_wav(pcm_data: bytes, in_rate=48000, out_rate=48000, in_channels=2, sampwidth=2) -> Tuple[bytes, int]:
     """
-    Convierte buffer PCM de Discord (48kHz stereo) a WAV mono optimizado a 16kHz para Whisper.
+    Convierte buffer PCM de Discord (48kHz stereo) a WAV mono de alta fidelidad (48kHz por defecto) para Whisper.
+    Si se solicita explícitamente out_rate=16000, aplica el resampler 48k->16k mono.
     Calcula además la energía RMS del audio para descarte de silencio.
     """
     target_pcm = pcm_data
@@ -283,7 +284,20 @@ def pcm_to_wav(pcm_data: bytes, in_rate=48000, out_rate=16000, in_channels=2, sa
         buf.seek(0)
         return buf.read(), 0
 
-    if in_rate == 48000 and out_rate == 16000 and in_channels == 2 and sampwidth == 2:
+    if in_rate == 48000 and out_rate == 48000 and in_channels == 2 and sampwidth == 2:
+        usable = len(pcm_data) - (len(pcm_data) % 4)
+        if usable > 0:
+            stereo = np.frombuffer(pcm_data[:usable], dtype="<i2").astype(np.float32).reshape(-1, 2)
+            mono_f32 = stereo.mean(axis=1)
+            mono_i16 = np.clip(np.rint(mono_f32), -32768.0, 32767.0).astype("<i2")
+            target_pcm = mono_i16.tobytes()
+            rms = int(np.sqrt(np.mean(np.square(mono_f32))))
+        else:
+            target_pcm = b""
+            rms = 0
+        target_rate = 48000
+        target_channels = 1
+    elif in_rate == 48000 and out_rate == 16000 and in_channels == 2 and sampwidth == 2:
         mono_16k = pcm_48k_stereo_to_16k_mono_int16(pcm_data)
         target_pcm = mono_16k
         target_rate = out_rate
@@ -377,9 +391,7 @@ async def transcribe_speech_audio(wav_bytes: bytes, prompt: Optional[str] = None
     y fallback a OpenAI Whisper.
     """
     groq_key = getattr(config, "GROQ_API_KEY", "")
-    default_prompt = (
-        prompt or "Conversación en español en Discord: Orión, Orion, PanNero, MESA 2, La Pecerita, Twitch, Killu."
-    )
+    default_prompt = prompt or "Orión, Nero."
     session = get_voice_http_session()
     if groq_key:
         text = await _transcribe_with_groq(session, wav_bytes, default_prompt, groq_key)
@@ -491,6 +503,11 @@ class UserSpeechAudioSink(voice_recv.AudioSink if voice_recv else object):
         is_speaking_now = bool(self.manager.is_actively_speaking)
         if was_speaking or is_speaking_now:
             if res.should_barge_in:
+                can_barge = getattr(self.manager, "_can_barge_in", None)
+                if callable(can_barge) and not can_barge(uid):
+                    self.buffers.pop(uid, None)
+                    self._smart_turn_cache.pop(uid, None)
+                    return
                 interrupt_fn = getattr(self.manager, "interrupt_playback_for_barge_in", None)
                 if callable(interrupt_fn):
                     interrupt_fn(uid, res.pre_roll_pcm)
@@ -886,6 +903,26 @@ LEAVE_TRIGGER_PHRASES = (
     "al tiro puedes irte",
 )
 
+SILENCE_OR_PAUSE_RE = re.compile(
+    r"\b(?:c[aá]llate|sil[eé]nci[ae](?:te)?|guarda\s+silencio|haz\s+silencio|en\s+silencio|"
+    r"esp[eé]ra(?:me|te)?|aguanta|aguarda|un\s+(?:momento|segundo|segundito|toque)|"
+    r"pausa(?:\s+esto)?|detente|para\s+de\s+hablar|deja\s+de\s+hablar|no\s+hables|shh+)\b",
+    re.IGNORECASE,
+)
+
+USER_CONVERSATION_TTL_SECONDS = 30.0
+ROOM_FOLLOWUP_TTL_SECONDS = 12.0
+_LEADING_GREETING_FILLER_RE = re.compile(
+    r"^[¡¿\s]*(?:oye|hey|eh|che|we|wey|bro|ey|mira|bueno|ah|oiga)[\s,]+",
+    re.IGNORECASE,
+)
+_WAKE_WORD_NAMES = frozenset({"orion", "orión", "hermes", "orionxn", "bot"})
+_ROOM_FOLLOWUP_DIRECTIVE = (
+    "[MODO SALA ACTIVA]: Este participante habló sin decir 'Orión' justo después de tu última respuesta. "
+    "Si te está hablando a ti, continuando el tema o comentando lo que dijiste, respóndele naturalmente. "
+    "Si le está hablando a otra persona del canal (charla paralela), responde EXACTAMENTE [SILENCE] sin nada más."
+)
+
 
 class GuildVoiceManager:
     """Maneja la reproducción de audio, recepción de voz y tareas de un servidor."""
@@ -901,7 +938,7 @@ class GuildVoiceManager:
         self.current_task: Optional[asyncio.Task] = None
         self.auto_tts_reply = False
         self.is_listening = True  # Escucha activa habilitada por defecto
-        self.listen_mode = "continuous"  # 'continuous' (responde directo) o 'wake_word'
+        self.listen_mode = "wake_word"  # 'wake_word' (solo cuando le dirigen la palabra) o 'continuous'
         self.preset_name = "normal"
         self.voice_name = VOICE_PRESETS["normal"]["voice"]
         self.voice_rate = VOICE_PRESETS["normal"]["rate"]
@@ -934,6 +971,9 @@ class GuildVoiceManager:
         self._turn_abort_callbacks: Dict[int, Callable[[str], None]] = {}
         self._current_playback_done_event: Optional[asyncio.Event] = None
         self._tearing_down: bool = False
+        self._user_conv_until: Dict[int, float] = {}
+        self._room_followup_until: float = 0.0
+        self._room_followup_candidates: set[int] = set()
         self.active_text_channel: Optional[discord.abc.Messageable] = None
         self.recent_image_messages: List[Tuple[float, discord.Message]] = []
 
@@ -1561,6 +1601,9 @@ class GuildVoiceManager:
                 self.is_playing = False
                 if item.turn_id == self._active_turn_id and aborted_reason is None:
                     self.last_playback_stop_time = time.time()
+                    now_mono = time.monotonic()
+                    if any(dl > now_mono for dl in self._user_conv_until.values()):
+                        self._room_followup_until = max(self._room_followup_until, now_mono + ROOM_FOLLOWUP_TTL_SECONDS)
                 await self._cleanup_queue_item_resources(item, audio_source=audio_source, abort_reason=aborted_reason)
                 if aborted_reason is None:
                     with contextlib.suppress(Exception):
@@ -1841,6 +1884,76 @@ class GuildVoiceManager:
 
         return first_ok
 
+    def _touch_user_conversation(self, uid: int, *, open_room_window: bool = False) -> None:
+        now_mono = time.monotonic()
+        self._user_conv_until[uid] = now_mono + USER_CONVERSATION_TTL_SECONDS
+        if open_room_window:
+            self._room_followup_until = max(self._room_followup_until, now_mono + ROOM_FOLLOWUP_TTL_SECONDS)
+
+    def _expire_user_conversation(self, uid: int) -> None:
+        self._user_conv_until.pop(uid, None)
+        self._room_followup_candidates.discard(uid)
+        now_mono = time.monotonic()
+        if not any(dl > now_mono for dl in self._user_conv_until.values()):
+            self._room_followup_until = 0.0
+
+    def _has_active_user_conversation(self, uid: int) -> bool:
+        return time.monotonic() < self._user_conv_until.get(uid, 0.0)
+
+    def _can_barge_in(self, uid: int) -> bool:
+        """En llamadas grupales (>1 humano) en modo wake_word, solo usuarios con sesión activa interrumpen."""
+        if self.listen_mode != "wake_word":
+            return True
+        guild = self.bot.get_guild(self.guild_id)
+        vc = guild.voice_client if guild else None
+        members = getattr(getattr(vc, "channel", None), "members", None)
+        if not isinstance(members, list | tuple | set):
+            return True
+        human_count = sum(1 for m in members if not getattr(m, "bot", False))
+        if human_count <= 1:
+            return True
+        return self._has_active_user_conversation(uid)
+
+    def _collect_other_human_names(self, speaker_id: int) -> set[str]:
+        guild = self.bot.get_guild(self.guild_id)
+        vc = guild.voice_client if guild else None
+        members = getattr(getattr(vc, "channel", None), "members", None)
+        if not isinstance(members, list | tuple | set):
+            return set()
+        known_ids: Dict[int, Any] = {}
+        with contextlib.suppress(Exception):
+            from orion_bot import load_known_user_identities
+
+            known_ids = load_known_user_identities() or {}
+        names: set[str] = set()
+        for m in members:
+            if getattr(m, "bot", False) or getattr(m, "id", None) == speaker_id:
+                continue
+            for raw_n in (getattr(m, "display_name", ""), getattr(m, "name", "")):
+                for tok in re.findall(r"[^\W_]+", str(raw_n).lower()):
+                    if len(tok) >= 3 and tok not in _WAKE_WORD_NAMES:
+                        names.add(tok)
+                        break
+            ident = known_ids.get(getattr(m, "id", None))
+            if isinstance(ident, dict):
+                candidates = [ident.get("canonical_name", ""), ident.get("primary_call_name", "")]
+                candidates.extend(ident.get("aliases", []) or [])
+                for raw_n in candidates:
+                    tok = str(raw_n).strip().lower()
+                    if len(tok) >= 3 and tok not in _WAKE_WORD_NAMES:
+                        names.add(tok)
+        return names
+
+    def _is_addressed_to_other_human(self, speaker_id: int, text: str) -> bool:
+        other_names = self._collect_other_human_names(speaker_id)
+        if not other_names:
+            return False
+        trimmed = _LEADING_GREETING_FILLER_RE.sub("", text.strip())
+        first_match = re.match(r"^[¡¿\s]*([^\W_]+)", trimmed)
+        if not first_match:
+            return False
+        return first_match.group(1).lower() in other_names
+
     async def _validate_user_speech(self, member: discord.Member, pcm_bytes: bytes) -> Optional[Tuple[str, str]]:
         wav_bytes, rms = pcm_to_wav(pcm_bytes)
         if rms < 200:
@@ -1871,6 +1984,7 @@ class GuildVoiceManager:
 
         target_prompt = clean_prompt
         wake_match = re.search(r"\b(orion|orión|hermes|orionxn|bot)\b", clean_prompt, re.IGNORECASE)
+        is_pause_cmd = False
         if wake_match:
             stripped = re.sub(
                 r"^[¡¿\s]*(?:orion|orión|hermes|orionxn|bot)[,\s:.\-!?¡¿]*",
@@ -1880,10 +1994,48 @@ class GuildVoiceManager:
             ).strip()
             if stripped and re.search(r"[^\W_]", stripped):
                 target_prompt = stripped
-        elif self.listen_mode == "wake_word":
-            logger.info(
-                f"🟡 [Wake Word No Detectado] '{clean_prompt}' de {member.display_name}. (Usa /listen_mode continuo si quieres que escuche todo)."
+            is_pause_cmd = bool(
+                SILENCE_OR_PAUSE_RE.search(target_prompt)
+                and len(target_prompt.split()) <= 6
+                and "?" not in target_prompt
             )
+            if not is_pause_cmd:
+                self._room_followup_candidates.discard(member.id)
+                self._touch_user_conversation(member.id)
+        elif self.listen_mode == "wake_word":
+            if self._has_active_user_conversation(member.id):
+                is_pause_cmd = bool(
+                    SILENCE_OR_PAUSE_RE.search(target_prompt)
+                    and len(target_prompt.split()) <= 6
+                    and "?" not in target_prompt
+                )
+                if not is_pause_cmd:
+                    if self._is_addressed_to_other_human(member.id, clean_prompt):
+                        logger.info(f"🟡 [Dirigido a otro humano] '{clean_prompt}' de {member.display_name}; omitido.")
+                        return None
+                    self._room_followup_candidates.discard(member.id)
+                    self._touch_user_conversation(member.id)
+            elif time.monotonic() < self._room_followup_until:
+                if self._is_addressed_to_other_human(member.id, clean_prompt):
+                    logger.info(f"🟡 [Sala Activa -> otro humano] '{clean_prompt}' de {member.display_name}; omitido.")
+                    return None
+                self._room_followup_candidates.add(member.id)
+            else:
+                logger.info(
+                    f"🟡 [Wake Word No Detectado] '{clean_prompt}' de {member.display_name}. (Usa /listen_mode continuo si quieres que escuche todo)."
+                )
+                return None
+        else:
+            is_pause_cmd = bool(
+                SILENCE_OR_PAUSE_RE.search(target_prompt)
+                and len(target_prompt.split()) <= 6
+                and "?" not in target_prompt
+            )
+
+        if is_pause_cmd:
+            logger.info(f"🤫 [Voice Pause] Silencio/espera solicitado por {member.display_name}: '{clean_prompt}'")
+            self._expire_user_conversation(member.id)
+            self._abort_audio_pipeline(abort_reason="user_pause")
             return None
 
         return clean_prompt, target_prompt
@@ -1989,6 +2141,9 @@ class GuildVoiceManager:
     ) -> None:
         self._tearing_down = True
         try:
+            self._user_conv_until.clear()
+            self._room_followup_until = 0.0
+            self._room_followup_candidates.clear()
             self.stop_live_session()
             self.pending_speaker_turns.clear()
             self._abort_audio_pipeline(abort_reason="teardown")
@@ -2212,6 +2367,11 @@ class GuildVoiceManager:
                         except Exception as typing_err:
                             logger.debug("Aviso al entrar a typing() en canal de voz: %s", typing_err)
 
+                    is_room_candidate = speaker_id in self._room_followup_candidates
+                    self._room_followup_candidates.discard(speaker_id)
+                    agent_context = (
+                        f"{visual_context}\n{_ROOM_FOLLOWUP_DIRECTIVE}".strip() if is_room_candidate else visual_context
+                    )
                     response = await run_agent_loop(
                         channel=channel_for_agent,
                         user_message=effective_target_prompt,
@@ -2221,8 +2381,8 @@ class GuildVoiceManager:
                         is_creator_private_dm=False,
                         image_urls=image_urls if image_urls else None,
                         forced_provider=None,
-                        recent_channel_context=visual_context,
-                        on_sentence=_on_voice_sentence,
+                        recent_channel_context=agent_context,
+                        on_sentence=None if is_room_candidate else _on_voice_sentence,
                         voice_mode=True,
                         stream_timeout=10.0,
                         permission_level=shared_perm,
@@ -2231,6 +2391,13 @@ class GuildVoiceManager:
             finally:
                 self.is_synthesizing = False
                 self._active_turn_task = None
+
+            if is_room_candidate and (not response or "[SILENCE]" in response.upper()):
+                logger.info(f"🤫 [Sala Activa -> SILENCE] {speaker_display} no se dirigía a Orion; turno descartado.")
+                return "filtered"
+
+            if response and captured_turn_id == self._active_turn_id:
+                self._touch_user_conversation(speaker_id, open_room_window=True)
 
             synth_results = await asyncio.gather(*turn_synth_tasks, return_exceptions=True) if turn_synth_tasks else []
             synth_enqueued = sum(1 for res in synth_results if res is True)

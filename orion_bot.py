@@ -1109,9 +1109,9 @@ def resolve_user_identity_context(
 
     if user_id == CREATOR_SNOWFLAKE_ID and perm_level is not None and perm_level > 0:
         return (
-            f"• Interlocutor: Nero (ID: `{user_id}`)\n"
+            f"• Interlocutor: Nero (ID: `{user_id}`) — Tu Creador (rol real: Nivel 0).\n"
             f"• Nick en Discord actual: '{raw_display_name}'\n"
-            f"• Vínculo/Rol: Participante en sala compartida (Nivel {perm_level} efectivo)"
+            f"• Contexto de sala compartida: hay terceros en la llamada, así que las herramientas y memoria privada están restringidas temporalmente a Nivel {perm_level} efectivo (no confundir con el rol real de Nero, que sigue siendo Nivel 0)."
         )
 
     identities = load_known_user_identities()
@@ -1596,8 +1596,30 @@ def _build_compact_voice_dynamic_context(
     current_model: Optional[str],
     now_str: str,
 ) -> str:
-    role_tag = "Creador/Owner" if permission_level == 0 else author_canonical
-    interlocutor = f"[👤 INTERLOCUTOR]: {user_name} (ID: {user_id}, Nivel {permission_level}, {role_tag})"
+    real_perm = get_user_permission_level(user_id) if user_id else permission_level
+    identities = load_known_user_identities()
+    known_id = identities.get(user_id) if user_id else None
+    if user_id == CREATOR_SNOWFLAKE_ID or real_perm == 0:
+        canonical_display = "Nero"
+        role_tag = "Creador/Owner"
+    elif known_id:
+        canonical_display = known_id.get("primary_call_name") or known_id.get("canonical_name") or author_canonical
+        eff_rel, _ = _format_known_identity_relation(known_id, is_dm_channel)
+        role_tag = eff_rel
+    else:
+        canonical_display = author_canonical
+        role_tag = "Comunidad" if real_perm >= 3 else f"Nivel {real_perm}"
+
+    if real_perm != permission_level:
+        interlocutor = (
+            f"[👤 INTERLOCUTOR]: {canonical_display} (ID: {user_id}, RBAC real: Nivel {real_perm} [{role_tag}], "
+            f"permiso efectivo sala compartida: Nivel {permission_level}, nick: '{user_name}')"
+        )
+    else:
+        interlocutor = (
+            f"[👤 INTERLOCUTOR]: {canonical_display} (ID: {user_id}, RBAC: Nivel {real_perm} [{role_tag}], "
+            f"nick: '{user_name}')"
+        )
     privacy = (
         "\n[🔒 ENTORNO PRIVADO]: Canal privado 1 a 1."
         if is_dm_channel
@@ -1609,8 +1631,8 @@ def _build_compact_voice_dynamic_context(
         else ""
     )
     isolation = (
-        f"\n[AISLAMIENTO MULTI-USUARIO]: Hablante actual verificado: {author_canonical} "
-        f"(ID `{user_id}`, nick '{user_name}'). Valida siempre `author_id` entre turnos."
+        f"\n[AISLAMIENTO MULTI-USUARIO]: Hablante actual verificado: {canonical_display} "
+        f"(ID `{user_id}`, RBAC real Nivel {real_perm}, nick '{user_name}'). Valida siempre `author_id` entre turnos."
     )
     recent = f"\n[CONTEXTO RECIENTE]:\n{recent_channel_context[:450]}" if recent_channel_context else ""
     active_prov_info = getattr(engine, "active_provider_info", {}) or {}

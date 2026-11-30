@@ -158,6 +158,7 @@ class SemanticRouter:
         r"\b(?:recu[eé]rdame|pon(?:me)?\s+un\s+recordatorio|crea\s+un\s+recordatorio|av[ií]same\s+en)\b",
         r"\b(?:qu[eé]|que)\s+(?:hora\s+es|d[ií]a\s+es|clima\s+hace|temperatura\s+hace)\b",
         r"\b(?:te\s+acuerdas|recuerdas)\s+(?:de\s+)?(?:lo\s+que|cuando)\b",
+        r"\b(?:con[eé]ctate|descon[eé]ctate|[uú]nete|m[eé]tete|mu[eé]vete|movernos)\b",
     ]
 
     def __init__(self):
