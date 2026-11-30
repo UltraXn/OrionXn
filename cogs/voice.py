@@ -1102,11 +1102,29 @@ class GuildVoiceManager:
 
     def _build_recent_call_chat_context(self) -> str:
         now = time.time()
-        fresh = [(a, c) for t, a, c in self.recent_call_chat if now - t < 600][-6:]
+        fresh = [(a, c) for t, a, c in self.recent_call_chat if now - t < 1800][-8:]
         if not fresh:
-            return ""
+            return "[💬 CHAT DE TEXTO DE LA LLAMADA]: (sin mensajes de texto recientes; si preguntan por el chat, dilo claramente y NO inventes mensajes)."
         lines = [f"- {a}: {c}" for a, c in fresh]
-        return "[💬 CHAT DE TEXTO DE LA LLAMADA (mensajes recientes)]:\n" + "\n".join(lines)
+        return "[💬 CHAT DE TEXTO DE LA LLAMADA (mensajes reales recientes)]:\n" + "\n".join(lines)
+
+    async def seed_recent_call_chat(self, channel: Any) -> None:
+        """Precarga los últimos mensajes humanos del chat de texto de la llamada al conectar."""
+        if not channel or not hasattr(channel, "history"):
+            return
+        try:
+            fetched: List[discord.Message] = []
+            async for msg in channel.history(limit=15):
+                if getattr(getattr(msg, "author", None), "bot", False):
+                    continue
+                if (getattr(msg, "clean_content", None) or getattr(msg, "content", "") or "").strip():
+                    fetched.append(msg)
+                    if len(fetched) >= 8:
+                        break
+            for msg in reversed(fetched):
+                self.record_call_chat_message(msg)
+        except Exception as exc:
+            logger.debug("Aviso precargando historial del chat de llamada: %s", exc)
 
     @staticmethod
     async def _collect_images_from_channels(
@@ -2675,6 +2693,9 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
             await mgr.start_live_session(vc)
         elif mgr.voice_engine == "classic":
             _track_voice_task(asyncio.create_task(mgr.ensure_vad_ready()))
+
+        if not mgr.recent_call_chat:
+            _track_voice_task(asyncio.create_task(mgr.seed_recent_call_chat(getattr(vc, "channel", target_channel))))
 
         return vc, mgr, status
 

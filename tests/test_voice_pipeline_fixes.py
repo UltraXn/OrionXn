@@ -1092,3 +1092,17 @@ async def test_leave_trigger_phonetic_variants_and_call_text_chat_awareness():
     assert "CHAT DE TEXTO DE LA LLAMADA" in ctx_block
     assert "Danni (Pan de Galletas)" in ctx_block
     assert "ya voy alguito mejor" in ctx_block
+
+    # seed_recent_call_chat precarga mensajes escritos ANTES del /join
+    mgr2 = cog.get_manager(967)
+    assert "NO inventes mensajes" in mgr2._build_recent_call_chat_context()
+
+    async def fake_history(limit=15):
+        yield msg
+
+    vc_ch.history = fake_history
+    with patch.object(orion_bot, "load_known_user_identities", return_value=fake_ids):
+        await mgr2.seed_recent_call_chat(vc_ch)
+    seeded = mgr2._build_recent_call_chat_context()
+    assert "Danni (Pan de Galletas)" in seeded
+    assert "ya voy alguito mejor" in seeded
