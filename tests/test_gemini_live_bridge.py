@@ -560,3 +560,33 @@ def test_hotreload_voice_updates_name_and_signals_event():
     assert s.voice_name == "Puck"
     assert s._resumption_handle is None
     assert s._hotreload_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_session_sets_v1beta_api_version(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = []
+
+    class _FakeConnectCtx:
+        async def __aenter__(self):
+            s._is_running = False
+            raise RuntimeError("stop-loop")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeClient:
+        def __init__(self, *, api_key=None, http_options=None):
+            captured.append({"api_key": api_key, "http_options": http_options})
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **kwargs: _FakeConnectCtx()))
+
+    monkeypatch.setattr(bridge, "genai", SimpleNamespace(Client=_FakeClient))
+    s = _new_session()
+    await s._run_session()
+
+    assert len(captured) == 1
+    http_options = captured[0]["http_options"]
+    assert http_options is not None
+    assert http_options.base_url == "https://generativelanguage.googleapis.com"
+    assert http_options.api_version == "v1beta"

@@ -84,8 +84,37 @@ _FORBIDDEN_TOOLS_LVL1 = frozenset(
     }
 )
 
+_SHARED_VOICE_FORBIDDEN_TOOLS = frozenset(
+    {
+        "save_memory",
+        "search_memory",
+        "oci_search_memory",
+        "oci_save_memory",
+        "oci_delete_memory",
+        "reminder",
+        "sla_status",
+        "briefing",
+        "follow_topic",
+        "read_agent_vault_logs",
+        "obsidian_search",
+        "obsidian_read_note",
+        "obsidian_write_note",
+        "obsidian_list_folder",
+        "obsidian_autolink",
+        "obsidian_generate_moc",
+        "obsidian_log_daily_chat",
+        "obsidian_update_profile",
+    }
+)
 
-def _filter_allowed_tools(perm_level: int) -> List[Dict[str, Any]]:
+
+def _is_forbidden_shared_voice_tool(tname: str, perm_level: int, voice_mode: bool) -> bool:
+    if not (voice_mode and perm_level >= 1):
+        return False
+    return tname in _SHARED_VOICE_FORBIDDEN_TOOLS or tname.startswith(("obsidian_", "oci_"))
+
+
+def _filter_allowed_tools(perm_level: int, voice_mode: bool = False) -> List[Dict[str, Any]]:
     """Filtra y deduplica herramientas según RBAC estricto."""
     if isinstance(perm_level, bool) or not isinstance(perm_level, int):
         return []
@@ -128,7 +157,7 @@ def _filter_allowed_tools(perm_level: int) -> List[Dict[str, Any]]:
     unique_tools = []
     for t in raw_tools:
         tname = t.get("function", {}).get("name")
-        if tname and tname not in seen_names:
+        if tname and tname not in seen_names and not _is_forbidden_shared_voice_tool(tname, perm_level, voice_mode):
             seen_names.add(tname)
             unique_tools.append(t)
     return unique_tools
@@ -1064,13 +1093,16 @@ def _score_single_tool(
     return score
 
 
-def retrieve_relevant_tools(query: str, perm_level: int = 0, top_k: int = 6) -> Optional[List[Dict[str, Any]]]:
+def retrieve_relevant_tools(
+    query: str, perm_level: int = 0, top_k: int = 6, voice_mode: bool = False
+) -> Optional[List[Dict[str, Any]]]:
     """
     Selección Dinámica de Herramientas (Dynamic Tool Retrieval):
     1. Si perm_level >= 3 -> Retorna None (sin herramientas para usuarios no autorizados).
     2. Filtra por permisos de nivel (Nivel 0: Todas; Nivel 1: Excluye destructivas/privadas).
-    3. Clasifica y puntúa las herramientas permitidas según la intención de la consulta.
-    4. Retorna las top_k herramientas más relevantes (reduciendo el consumo de tokens en un 80%).
+    3. En llamada de voz compartida (voice_mode=True y perm_level >= 1), excluye herramientas privadas/vault/memoria.
+    4. Clasifica y puntúa las herramientas permitidas según la intención de la consulta.
+    5. Retorna las top_k herramientas más relevantes (reduciendo el consumo de tokens en un 80%).
     """
     if (
         isinstance(perm_level, bool)
@@ -1082,7 +1114,7 @@ def retrieve_relevant_tools(query: str, perm_level: int = 0, top_k: int = 6) -> 
     ):
         return None
 
-    allowed_tools = _filter_allowed_tools(perm_level)
+    allowed_tools = _filter_allowed_tools(perm_level, voice_mode=voice_mode)
 
     if not query or len(query.strip()) < 3:
         return _get_default_tools(allowed_tools)

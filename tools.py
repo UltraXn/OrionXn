@@ -5066,8 +5066,23 @@ def _resolve_target_voice_channel(guild: Any, channel_id: Optional[int], user_id
     return None
 
 
-async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
-    """Conecta o mueve el cliente de voz al canal destino."""
+async def _connect_or_move_voice(
+    guild: Any, target_channel: Any, text_channel_id: Optional[int] = None
+) -> str:
+    """Conecta o mueve el cliente de voz al canal destino garantizando recepción de audio."""
+    voice_cog = _DISCORD_BOT_INSTANCE.get_cog("Voz & TTS") if _DISCORD_BOT_INSTANCE else None
+    active_text_ch = guild.get_channel(text_channel_id) if (text_channel_id and hasattr(guild, "get_channel")) else None
+
+    if voice_cog and hasattr(voice_cog, "ensure_connected_and_listening"):
+        _, mgr, status = await voice_cog.ensure_connected_and_listening(
+            guild, target_channel, active_text_channel=active_text_ch
+        )
+        if status == "moved":
+            return f"🔊 OrionXn se movió al canal de voz **{target_channel.name}** (Escucha activa, motor `{mgr.voice_engine}`)."
+        if status == "already":
+            return f"🔊 OrionXn ya está conectado a **{target_channel.name}** (Escucha activa, motor `{mgr.voice_engine}`)."
+        return f"🎙️ OrionXn se conectó a **{target_channel.name}** con escucha de micrófono activa (Motor: `{mgr.voice_engine}`)."
+
     if guild.voice_client:
         if guild.voice_client.channel.id != target_channel.id:
             await guild.voice_client.move_to(target_channel)
@@ -5075,7 +5090,6 @@ async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
         return f"🔊 OrionXn ya está conectado a **{target_channel.name}**."
 
     await target_channel.connect()
-    voice_cog = _DISCORD_BOT_INSTANCE.get_cog("Voz & TTS")
     if voice_cog:
         mgr = voice_cog.get_manager(guild.id)
         await mgr.start_worker()
@@ -5083,7 +5097,10 @@ async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
 
 
 async def tool_join_voice(
-    channel_id: Optional[int] = None, user_id: Optional[int] = None, guild_id: Optional[int] = None
+    channel_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    guild_id: Optional[int] = None,
+    text_channel_id: Optional[int] = None,
 ) -> str:
     """Conecta a OrionXn al canal de voz indicado o al canal donde esté el usuario."""
     if not _DISCORD_BOT_INSTANCE:
@@ -5098,27 +5115,43 @@ async def tool_join_voice(
         return "❌ No se pudo determinar el canal de voz. Asegúrate de estar en una llamada o indicar el ID del canal."
 
     try:
-        return await _connect_or_move_voice(guild, target_channel)
+        return await _connect_or_move_voice(guild, target_channel, text_channel_id=text_channel_id)
     except Exception as e:
         logger.exception("Error en tool_join_voice: %s", e)
         return f"❌ Error al conectar a voz: {e}"
 
 
-async def _ensure_voice_connected(guild: Any, user_id: Optional[int], voice_cog: Any) -> None:
+async def _ensure_voice_connected(
+    guild: Any, user_id: Optional[int], voice_cog: Any, text_channel_id: Optional[int] = None
+) -> None:
     """Intenta conectar automáticamente al canal del usuario si el bot aún no está conectado."""
     if not guild.voice_client and user_id:
         member = guild.get_member(user_id)
         if member and member.voice and member.voice.channel:
             try:
-                await member.voice.channel.connect()
-                mgr = voice_cog.get_manager(guild.id)
-                await mgr.start_worker()
+                active_text_ch = (
+                    guild.get_channel(text_channel_id)
+                    if (text_channel_id and hasattr(guild, "get_channel"))
+                    else None
+                )
+                if voice_cog and hasattr(voice_cog, "ensure_connected_and_listening"):
+                    await voice_cog.ensure_connected_and_listening(
+                        guild, member.voice.channel, active_text_channel=active_text_ch
+                    )
+                else:
+                    await member.voice.channel.connect()
+                    mgr = voice_cog.get_manager(guild.id)
+                    await mgr.start_worker()
             except Exception as ce:
                 logger.exception("Error conectando a voz automáticamente: %s", ce)
 
 
 async def tool_speak_voice(
-    text: str, voice: Optional[str] = None, guild_id: Optional[int] = None, user_id: Optional[int] = None
+    text: str,
+    voice: Optional[str] = None,
+    guild_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    text_channel_id: Optional[int] = None,
 ) -> str:
     """Sintetiza texto en voz neuronal y lo reproduce en el canal de voz actual."""
     if not _DISCORD_BOT_INSTANCE:
@@ -5132,7 +5165,7 @@ async def tool_speak_voice(
     if not voice_cog:
         return "❌ Módulo de Voz & TTS no cargado."
 
-    await _ensure_voice_connected(guild, user_id, voice_cog)
+    await _ensure_voice_connected(guild, user_id, voice_cog, text_channel_id=text_channel_id)
 
     if not guild.voice_client:
         return "❌ OrionXn no está conectado a un canal de voz. Conéctate primero o usa voice_join."
@@ -7422,11 +7455,13 @@ async def _disp_play_anime(args: Dict[str, Any], perm: int, uid: int, cid: int) 
 
 
 async def _disp_voice_join(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:
-    return await tool_join_voice(channel_id=args.get("channel_id"), user_id=uid)
+    return await tool_join_voice(channel_id=args.get("channel_id"), user_id=uid, text_channel_id=cid)
 
 
 async def _disp_voice_speak(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:
-    return await tool_speak_voice(text=args.get("text", ""), voice=args.get("voice"), user_id=uid)
+    return await tool_speak_voice(
+        text=args.get("text", ""), voice=args.get("voice"), user_id=uid, text_channel_id=cid
+    )
 
 
 async def _disp_discord_find_member(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:

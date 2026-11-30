@@ -3,21 +3,39 @@ import contextlib
 import io
 import logging
 import re
-import tempfile
+import threading
 import time
 import unicodedata
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 import discord
+import numpy as np
 from discord import app_commands
 from discord.ext import commands
 
 import config
-from emoji_manager import clean_emojis_for_tts
+import telemetry
+from voice_engine.audio_utils import (
+    pcm_48k_stereo_to_16k_mono_float32,
+    pcm_48k_stereo_to_16k_mono_int16,
+)
+from voice_engine.text_filters import clean_text_for_tts, is_meaningful_voice_transcript
+from voice_engine.tts_stream import (
+    QueueAudioItem,
+    synthesize_tts_stream_source,
+)
+from voice_engine.vad_turn import (
+    SileroVadOnnx,
+    SmartTurnV3Onnx,
+    VadTurnDetector,
+    ensure_silero_vad_model,
+    ensure_smart_turn_model,
+)
 
 try:
     from voice_engine.gemini_live_bridge import GeminiLiveSession
@@ -39,6 +57,31 @@ try:
     import davey
     from discord.ext import voice_recv
 
+    _LAST_DECODE_WARN_AT: Dict[int, float] = {}
+
+    def _warn_decode_throttled(ssrc: int, msg: str) -> None:
+        now = time.monotonic()
+        if now - _LAST_DECODE_WARN_AT.get(ssrc, 0.0) >= 15.0:
+            _LAST_DECODE_WARN_AT[ssrc] = now
+            logger.warning(msg)
+
+    class _OrionVoiceRecvClient(voice_recv.VoiceRecvClient):
+        """VoiceRecvClient con hook tolerante a payloads Voice Gateway v8 sin audio_ssrc."""
+
+        def create_connection_state(self):
+            from discord.ext.voice_recv.gateway import hook as vr_hook
+            from discord.voice_state import VoiceConnectionState
+
+            async def _safe_hook(ws, msg):
+                try:
+                    await vr_hook(ws, msg)
+                except KeyError as ke:
+                    logger.debug(f"voice_recv hook ignoró campo ausente {ke} en op={msg.get('op')}")
+
+            return VoiceConnectionState(self, hook=_safe_hook)
+
+    _RAW_VOICE_RECV_CLS = voice_recv.VoiceRecvClient
+
     # Patch Opus decoder to gracefully ignore DAVE handshake noise / corrupted packets
     if hasattr(discord, "opus") and hasattr(discord.opus, "Decoder"):
         _orig_opus_decode = discord.opus.Decoder.decode
@@ -46,7 +89,10 @@ try:
         def _safe_opus_decode(self, data, *, fec=False):
             try:
                 return _orig_opus_decode(self, data, fec=fec)
-            except Exception:
+            except Exception as oe:
+                _warn_decode_throttled(
+                    id(self), f"⚠️ [Voice Opus] Error decodificando frame ({len(data) if data else 0}B): {oe}"
+                )
                 return bytes(3840)
 
         discord.opus.Decoder.decode = _safe_opus_decode
@@ -59,7 +105,8 @@ try:
             _orig_decode_packet = v_opus.PacketDecoder._decode_packet
 
             def _dave_aware_decode_packet(self, packet):
-                if packet and getattr(packet, "decrypted_data", None):
+                payload = getattr(packet, "decrypted_data", None) if packet else None
+                if payload and payload != b"\xf8\xff\xfe":
                     vc = getattr(getattr(self, "sink", None), "voice_client", None)
                     conn = getattr(vc, "_connection", None)
                     dave_session = getattr(conn, "dave_session", None)
@@ -73,13 +120,19 @@ try:
 
                         if user_id:
                             try:
-                                decrypted_payload = dave_session.decrypt(
-                                    user_id, davey.MediaType.audio, packet.decrypted_data
-                                )
+                                decrypted_payload = dave_session.decrypt(user_id, davey.MediaType.audio, payload)
                                 if decrypted_payload:
                                     packet.decrypted_data = decrypted_payload
                             except Exception as de:
-                                logger.debug(f"DAVE decrypt aviso (ssrc={self.ssrc}, user={user_id}): {de}")
+                                _warn_decode_throttled(
+                                    self.ssrc,
+                                    f"⚠️ [Voice DAVE] Fallo al descifrar audio (ssrc={self.ssrc}, user={user_id}): {de}",
+                                )
+                        else:
+                            _warn_decode_throttled(
+                                self.ssrc,
+                                f"⚠️ [Voice DAVE] Paquete entrante sin user_id mapeado aún (ssrc={self.ssrc}).",
+                            )
 
                 return _orig_decode_packet(self, packet)
 
@@ -89,6 +142,19 @@ try:
 except ImportError:
     voice_recv = None
     davey = None
+    _OrionVoiceRecvClient = None
+    _RAW_VOICE_RECV_CLS = None
+
+
+def _resolve_voice_recv_cls():
+    """Retorna la clase VoiceRecvClient activa (respetando mocks en tests)."""
+    if voice_recv is None:
+        return None
+    vr_cls = getattr(voice_recv, "VoiceRecvClient", None)
+    if _OrionVoiceRecvClient is not None and vr_cls is _RAW_VOICE_RECV_CLS:
+        return _OrionVoiceRecvClient
+    return vr_cls
+
 
 try:
     import edge_tts
@@ -156,11 +222,11 @@ VOICE_PRESETS = {
 }
 
 DEFAULT_VOICE = "es-CL-LorenzoNeural"
-SILENCE_THRESHOLD_SECONDS = (
-    0.55  # Ventana de corte natural equilibrada (550ms para no cortar frases a mitad de respiro o pausa)
-)
+SILENCE_THRESHOLD_SECONDS = 0.35
+SMART_TURN_MAX_WAIT_SECONDS = 1.5
 MIN_SPEECH_BYTES = int(48000 * 2 * 2 * 0.25)  # Mínimo 250ms de audio PCM (48kHz, 16bit, 2ch) = ~48KB
-FRAME_RMS_SPEECH_GATE = 120  # Umbral RMS por frame para VAD ultraligero
+FRAME_RMS_SPEECH_GATE = 120  # Umbral RMS por frame para fallback sincrono
+BARGE_IN_RMS_FLOOR = 450
 ACOUSTIC_ECHO_COOLDOWN_SECONDS = (
     1.8  # Ventana de amortiguación para evitar captura de reverberación acústica tras hablar
 )
@@ -194,19 +260,7 @@ def normalize_for_echo_comparison(text: str) -> str:
     return normalized
 
 
-def clean_text_for_tts(text: str) -> str:
-    """Limpia markdown, código, links y artefactos para que el TTS suene fluido y natural."""
-    if not text:
-        return ""
-    text = re.sub(r"```[\s\S]*?```", " [código omitido] ", text)
-    text = re.sub(r"`[^`]*`", "", text)
-    text = re.sub(r"https?://\S+", "enlace web", text)
-    # Emojis custom <:x:id>/<a:x:id> y menciones <@id>/<@!id>/<@&id>/<#id>: antes de quitar '>' sueltos
-    text = clean_emojis_for_tts(text)
-    text = re.sub(r":(?=[A-Za-z0-9_\-+]*[A-Za-z])[A-Za-z0-9_\-+]{2,32}:", "", text)  # :kekw: (no horas 10:30:45)
-    text = re.sub(r"[*_~>#]", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+# clean_text_for_tts importado desde voice_engine.text_filters (fuente única compartida)
 
 
 def pcm_to_wav(pcm_data: bytes, in_rate=48000, out_rate=16000, in_channels=2, sampwidth=2) -> Tuple[bytes, int]:
@@ -217,15 +271,32 @@ def pcm_to_wav(pcm_data: bytes, in_rate=48000, out_rate=16000, in_channels=2, sa
     target_pcm = pcm_data
     target_rate = in_rate
     target_channels = in_channels
-    rms = 1000
+    rms = 0
 
-    if audioop:
+    if not pcm_data:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            wav_file.setnchannels(1 if (in_rate == 48000 and in_channels == 2 and sampwidth == 2) else in_channels)
+            wav_file.setsampwidth(sampwidth)
+            wav_file.setframerate(out_rate if (in_rate == 48000 and in_channels == 2 and sampwidth == 2) else in_rate)
+            wav_file.writeframes(b"")
+        buf.seek(0)
+        return buf.read(), 0
+
+    if in_rate == 48000 and out_rate == 16000 and in_channels == 2 and sampwidth == 2:
+        mono_16k = pcm_48k_stereo_to_16k_mono_int16(pcm_data)
+        target_pcm = mono_16k
+        target_rate = out_rate
+        target_channels = 1
+        if mono_16k:
+            samples = np.frombuffer(mono_16k, dtype="<i2").astype(np.float32)
+            rms = int(np.sqrt(np.mean(np.square(samples))))
+        else:
+            rms = 0
+    elif audioop:
         try:
-            # 1. Convertir estéreo a mono
             mono_pcm = audioop.tomono(pcm_data, sampwidth, 0.5, 0.5)
-            # 2. Resamplear de 48000 a 16000
             resampled_pcm, _ = audioop.ratecv(mono_pcm, sampwidth, 1, in_rate, out_rate, None)
-            # 3. Calcular RMS
             rms = audioop.rms(resampled_pcm, sampwidth)
             target_pcm = resampled_pcm
             target_rate = out_rate
@@ -306,7 +377,9 @@ async def transcribe_speech_audio(wav_bytes: bytes, prompt: Optional[str] = None
     y fallback a OpenAI Whisper.
     """
     groq_key = getattr(config, "GROQ_API_KEY", "")
-    default_prompt = prompt or "Conversación en español, Killu, Orion, Discord, Twitch, La Pecerita."
+    default_prompt = (
+        prompt or "Conversación en español en Discord: Orión, Orion, PanNero, MESA 2, La Pecerita, Twitch, Killu."
+    )
     session = get_voice_http_session()
     if groq_key:
         text = await _transcribe_with_groq(session, wav_bytes, default_prompt, groq_key)
@@ -334,6 +407,11 @@ class UserSpeechAudioSink(voice_recv.AudioSink if voice_recv else object):
         self.user_members: Dict[int, discord.Member] = {}
         self._watcher_task: Optional[asyncio.Task] = None
         self._speech_tasks: set[asyncio.Task] = set()
+        self._vad_executor: Optional[ThreadPoolExecutor] = None
+        self._inflight_vad_futures: int = 0
+        self._vad_submit_lock = threading.Lock()
+        self._fallback_vad_detector: Optional[VadTurnDetector] = None
+        self._smart_turn_cache: Dict[int, Tuple[int, bool]] = {}
         self.is_running = True
 
     def start_watcher(self):
@@ -344,7 +422,20 @@ class UserSpeechAudioSink(voice_recv.AudioSink if voice_recv else object):
         self.is_running = False
         if self._watcher_task and not self._watcher_task.done():
             self._watcher_task.cancel()
+        with self._vad_submit_lock:
+            executor = self._vad_executor
+            self._vad_executor = None
+            self._inflight_vad_futures = 0
+        if executor is not None:
+            with contextlib.suppress(Exception):
+                executor.shutdown(wait=False, cancel_futures=True)
+        detector = getattr(self.manager, "vad_detector", None) or self._fallback_vad_detector
+        if detector is not None:
+            for uid in list(self.user_members.keys()):
+                with contextlib.suppress(Exception):
+                    detector.reset_user(uid)
         self.buffers.clear()
+        self._smart_turn_cache.clear()
 
     def cleanup(self):
         """Método abstracto obligatorio de voice_recv.AudioSink."""
@@ -353,72 +444,336 @@ class UserSpeechAudioSink(voice_recv.AudioSink if voice_recv else object):
     def wants_opus(self) -> bool:
         return False  # Queremos PCM decodificado (48kHz, 16-bit estéreo)
 
-    def write(self, user: Optional[discord.User | discord.Member], data):
-        if not self.is_running or not user or user.bot:
-            return
+    def _get_vad_detector(self) -> VadTurnDetector:
+        det = getattr(self.manager, "vad_detector", None)
+        if det is not None:
+            return det
+        if self._fallback_vad_detector is None:
+            self._fallback_vad_detector = VadTurnDetector(barge_in_rms_floor=BARGE_IN_RMS_FLOOR)
+        return self._fallback_vad_detector
 
-        uid = user.id
-        if isinstance(user, discord.Member):
-            self.user_members[uid] = user
+    def _touch_speaker_activity(self, uid: int) -> None:
+        now_ts = time.time()
+        self.last_audio_time[uid] = now_ts
+        activity_map = getattr(self.manager, "_last_speaker_activity_ts", None)
+        if isinstance(activity_map, dict):
+            activity_map[uid] = now_ts
 
-        # Modo Gemini Live: Stream continuo directo sin esperar silencios ni VAD local ni TTS.
-        # write() corre en el hilo PacketRouter de voice_recv: push_discord_audio es thread-safe
-        # (resamplea aquí y cruza al event loop con call_soon_threadsafe). Sin gate anti-eco:
-        # el barge-in necesita oír al usuario mientras Orion habla. El uid separa el estado de
-        # resampleo por hablante y permite mezclar voces simultáneas en vez de concatenarlas.
-        if getattr(self.manager, "voice_engine", "classic") == "live":
-            live = self.manager.live_session
-            if live and data.pcm:
-                live.push_discord_audio(data.pcm, uid)
-            return
-
-        # Anti-eco acústico: no capturar paquetes de audio mientras el bot habla, sintetiza
-        # o se encuentra dentro de la ventana de amortiguación acústica de la habitación.
+    def _write_sync_fallback(self, uid: int, user: Any, raw_pcm: bytes) -> None:
         if self.manager.is_actively_speaking:
-            # Purgar cualquier buffer residual acumulado para evitar procesar colas de audio huérfanas
-            if uid in self.buffers:
-                del self.buffers[uid]
+            self.buffers.pop(uid, None)
+            self._smart_turn_cache.pop(uid, None)
             return
 
-        # VAD ultraligero por frame (RMS gate)
-        frame_rms = audioop.rms(data.pcm, 2) if audioop else 200
-
-        # Si aún no hemos empezado a capturar este turno y el frame es ruido de fondo, ignorar
+        samples = np.frombuffer(raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)], dtype="<i2").astype(np.float32)
+        frame_rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size > 0 else 0.0
         if uid not in self.buffers and frame_rms < FRAME_RMS_SPEECH_GATE:
             return
-
         if uid not in self.buffers:
             self.buffers[uid] = bytearray()
             logger.info(f"🎙️ [Voz Entrante] Comenzando a capturar audio de {getattr(user, 'display_name', uid)}...")
-
-        self.buffers[uid].extend(data.pcm)
-
-        # Solo si hay energía vocal real actualizamos el timestamp.
-        # Si el usuario hace una pausa, el timestamp no se actualiza y el contador de silencio (350ms)
-        # empieza a correr inmediatamente sin ser reseteado por el ruido/hiss ambiental del micrófono.
+        self.buffers[uid].extend(raw_pcm)
+        self._smart_turn_cache.pop(uid, None)
         if frame_rms >= FRAME_RMS_SPEECH_GATE:
-            self.last_audio_time[uid] = time.time()
+            self._touch_speaker_activity(uid)
+
+    def _apply_vad_frame(
+        self,
+        uid: int,
+        user: Any,
+        raw_pcm: bytes,
+        res: Any,
+        was_speaking: bool,
+    ) -> None:
+        if not self.is_running:
+            return
+        self.user_members[uid] = user
+        is_speaking_now = bool(self.manager.is_actively_speaking)
+        if was_speaking or is_speaking_now:
+            if res.should_barge_in:
+                interrupt_fn = getattr(self.manager, "interrupt_playback_for_barge_in", None)
+                if callable(interrupt_fn):
+                    interrupt_fn(uid, res.pre_roll_pcm)
+                self._smart_turn_cache.pop(uid, None)
+                return
+            if res.keep_forwarding:
+                buf = self.buffers.setdefault(uid, bytearray())
+                buf.extend(raw_pcm)
+                self._smart_turn_cache.pop(uid, None)
+                self._touch_speaker_activity(uid)
+                return
+            self.buffers.pop(uid, None)
+            self._smart_turn_cache.pop(uid, None)
+            return
+
+        if uid not in self.buffers and not res.is_speech and res.rms_int16 < FRAME_RMS_SPEECH_GATE:
+            return
+        if uid not in self.buffers:
+            self.buffers[uid] = bytearray()
+            logger.info(f"🎙️ [Voz Entrante] Comenzando a capturar audio de {getattr(user, 'display_name', uid)}...")
+        self.buffers[uid].extend(raw_pcm)
+        self._smart_turn_cache.pop(uid, None)
+        if res.is_speech or res.rms_int16 >= FRAME_RMS_SPEECH_GATE:
+            self._touch_speaker_activity(uid)
+
+    def write(self, user: Optional[discord.User | discord.Member], data):
+        if not self.is_running or not user or user.bot:
+            return
+        raw_pcm = getattr(data, "pcm", None) if data is not None else None
+        if not raw_pcm:
+            return
+
+        uid = user.id
+        self.user_members[uid] = user
+
+        # Modo Gemini Live: Stream continuo directo sin esperar silencios ni VAD local ni TTS.
+        if getattr(self.manager, "voice_engine", "classic") == "live":
+            live = self.manager.live_session
+            if live is not None:
+                live.push_discord_audio(raw_pcm, uid)
+                return
+
+        bot_loop = getattr(getattr(self.manager, "bot", None), "loop", None)
+        if not (isinstance(bot_loop, asyncio.AbstractEventLoop) and bot_loop.is_running()):
+            self._write_sync_fallback(uid, user, raw_pcm)
+            return
+
+        is_speaking = bool(self.manager.is_actively_speaking)
+        detector = self._get_vad_detector()
+        with self._vad_submit_lock:
+            if not self.is_running or self._inflight_vad_futures >= 25:
+                return
+            if self._vad_executor is None:
+                self._vad_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orion-vad")
+            self._inflight_vad_futures += 1
+            executor = self._vad_executor
+
+        def _run_vad_job() -> None:
+            try:
+                if not self.is_running:
+                    return
+                res = detector.ingest_packet(uid, raw_pcm, is_bot_playing=is_speaking)
+                if self.is_running and not bot_loop.is_closed():
+                    bot_loop.call_soon_threadsafe(
+                        self._apply_vad_frame,
+                        uid,
+                        user,
+                        raw_pcm,
+                        res,
+                        is_speaking,
+                    )
+            finally:
+                with self._vad_submit_lock:
+                    self._inflight_vad_futures = max(0, self._inflight_vad_futures - 1)
+
+        try:
+            executor.submit(_run_vad_job)
+        except RuntimeError:
+            with self._vad_submit_lock:
+                self._inflight_vad_futures = max(0, self._inflight_vad_futures - 1)
+
+    async def _should_flush_speaker(self, uid: int, buf: bytearray, elapsed: float) -> Tuple[bool, int]:
+        smart_turn = getattr(self.manager, "smart_turn", None)
+        if elapsed >= SMART_TURN_MAX_WAIT_SECONDS or smart_turn is None or not smart_turn.is_onnx_loaded:
+            return True, 0
+
+        snap_len = len(buf)
+        cached = self._smart_turn_cache.get(uid)
+        if cached is not None and cached[0] == snap_len:
+            return cached[1], 0
+
+        audio_f32 = pcm_48k_stereo_to_16k_mono_float32(bytes(buf))
+        t0 = time.perf_counter()
+        is_complete, _prob = await asyncio.to_thread(smart_turn.predict_complete, audio_f32)
+        smart_turn_ms = max(0, round((time.perf_counter() - t0) * 1000))
+
+        cur_buf = self.buffers.get(uid)
+        if cur_buf is None or len(cur_buf) != snap_len:
+            return False, smart_turn_ms
+        self._smart_turn_cache[uid] = (snap_len, is_complete)
+        return is_complete, smart_turn_ms
+
+    async def _poll_silence_once(self) -> None:
+        now = time.time()
+        users_to_process = []
+
+        for uid, buf in list(self.buffers.items()):
+            if len(buf) == 0:
+                continue
+            last_time = self.last_audio_time.get(uid, 0.0)
+            elapsed = now - last_time
+            if elapsed < SILENCE_THRESHOLD_SECONDS:
+                continue
+            if len(buf) < MIN_SPEECH_BYTES:
+                logger.debug(f"Ruido muy corto descartado ({len(buf)} bytes)")
+                self.buffers.pop(uid, None)
+                self._smart_turn_cache.pop(uid, None)
+                continue
+
+            should_flush, smart_turn_ms = await self._should_flush_speaker(uid, buf, elapsed)
+            if not should_flush:
+                continue
+
+            pcm_bytes = bytes(self.buffers.pop(uid))
+            self._smart_turn_cache.pop(uid, None)
+            st_map = getattr(self.manager, "_last_smart_turn_ms", None)
+            if isinstance(st_map, dict):
+                st_map[uid] = smart_turn_ms
+            users_to_process.append((uid, pcm_bytes, self.user_members.get(uid)))
+
+        for _uid, pcm_bytes, member in users_to_process:
+            if member:
+                task = asyncio.create_task(self.manager.handle_user_speech(member, pcm_bytes))
+                self._speech_tasks.add(task)
+                task.add_done_callback(self._speech_tasks.discard)
 
     async def _silence_watcher_loop(self):
         while self.is_running:
             await asyncio.sleep(0.05)  # Sondeo ultrarrápido a 50ms para respuesta instantánea
-            now = time.time()
-            users_to_process = []
+            await self._poll_silence_once()
 
-            for uid, buf in list(self.buffers.items()):
-                last_time = self.last_audio_time.get(uid, 0)
-                if now - last_time >= SILENCE_THRESHOLD_SECONDS and len(buf) > 0:
-                    if len(buf) >= MIN_SPEECH_BYTES:
-                        users_to_process.append((uid, bytes(buf), self.user_members.get(uid)))
-                    else:
-                        logger.debug(f"Ruido muy corto descartado ({len(buf)} bytes)")
-                    self.buffers[uid] = bytearray()
 
-            for _uid, pcm_bytes, member in users_to_process:
-                if member:
-                    task = asyncio.create_task(self.manager.handle_user_speech(member, pcm_bytes))
-                    self._speech_tasks.add(task)
-                    task.add_done_callback(self._speech_tasks.discard)
+def _elapsed_ms(end: Optional[float], start: Optional[float]) -> int:
+    if end is None or start is None:
+        return 0
+    return max(0, round((end - start) * 1000))
+
+
+def record_voice_turn_metrics(
+    t_start: float,
+    t_stt_done: Optional[float] = None,
+    t_batch_done: Optional[float] = None,
+    t_llm_first_sentence: Optional[float] = None,
+    t_tts_first_chunk: Optional[float] = None,
+    t_playback_start: Optional[float] = None,
+    smart_turn_ms: int = 0,
+) -> Dict[str, Any]:
+    """Calcula métricas en milisegundos y resumen logueable por etapa de un turno de voz."""
+    safe_smart_turn_ms = max(0, int(smart_turn_ms or 0))
+    stt_ms = _elapsed_ms(t_stt_done, t_start)
+    batch_ms = _elapsed_ms(t_batch_done, t_stt_done)
+    llm_anchor = t_batch_done if t_batch_done is not None else (t_stt_done if t_stt_done is not None else t_start)
+    llm_ttfb_ms = _elapsed_ms(t_llm_first_sentence, llm_anchor)
+    tts_init_ms = _elapsed_ms(t_tts_first_chunk, t_llm_first_sentence)
+    total_to_audio_ms = _elapsed_ms(t_playback_start, t_start)
+    summary = (
+        f"[Voice Latency] stt={stt_ms}ms batch={batch_ms}ms smart_turn={safe_smart_turn_ms}ms "
+        f"llm_ttfb={llm_ttfb_ms}ms tts_init={tts_init_ms}ms total_to_audio={total_to_audio_ms}ms"
+    )
+    return {
+        "stt_ms": stt_ms,
+        "batch_ms": batch_ms,
+        "smart_turn_ms": safe_smart_turn_ms,
+        "llm_ttfb_ms": llm_ttfb_ms,
+        "tts_init_ms": tts_init_ms,
+        "total_to_audio_ms": total_to_audio_ms,
+        "summary": summary,
+    }
+
+
+class _VoiceTurnTracker:
+    """Rastrea checkpoints de latencia y cierre único de span cross-task por turno de voz."""
+
+    def __init__(
+        self,
+        voice_span: telemetry.Span,
+        *,
+        t_start: float,
+        smart_turn_ms: int,
+        vad_backend: str,
+        turn_backend: str,
+        on_close: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        self.voice_span = voice_span
+        self.t_start = t_start
+        self.smart_turn_ms = max(0, int(smart_turn_ms or 0))
+        self.vad_backend = vad_backend
+        self.turn_backend = turn_backend
+        self.t_stt_done: Optional[float] = None
+        self.t_batch_done: Optional[float] = None
+        self.t_llm_first_sentence: Optional[float] = None
+        self.t_tts_first_chunk: Optional[float] = None
+        self.t_playback_start: Optional[float] = None
+        self.provider: Optional[str] = None
+        self.turn_id: Optional[int] = None
+        self.handed_off_to_audio = False
+        self._closed = False
+        self._on_close = on_close
+
+    def mark_stt_done(self) -> None:
+        if self.t_stt_done is None:
+            self.t_stt_done = time.perf_counter()
+
+    def mark_batch_done(self) -> None:
+        if self.t_batch_done is None:
+            self.t_batch_done = time.perf_counter()
+
+    def mark_llm_first_sentence(self) -> None:
+        if self.t_llm_first_sentence is None:
+            self.t_llm_first_sentence = time.perf_counter()
+
+    def mark_tts_first_chunk(self) -> None:
+        if self.t_tts_first_chunk is None:
+            self.t_tts_first_chunk = time.perf_counter()
+
+    def on_first_play(self) -> None:
+        if not self._closed and self.t_playback_start is None:
+            self.t_playback_start = time.perf_counter()
+        self.finish(status="ok")
+
+    def on_abort(self, reason: str = "aborted") -> None:
+        if reason.startswith("error:"):
+            self.finish(status="error")
+        elif reason == "empty":
+            self.finish(status="empty")
+        else:
+            self.finish(status="aborted")
+
+    def finish(self, status: str = "ok", *, error: Optional[BaseException] = None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._on_close is not None:
+            with contextlib.suppress(Exception):
+                self._on_close(self)
+        metrics = record_voice_turn_metrics(
+            self.t_start,
+            t_stt_done=self.t_stt_done,
+            t_batch_done=self.t_batch_done,
+            t_llm_first_sentence=self.t_llm_first_sentence,
+            t_tts_first_chunk=self.t_tts_first_chunk,
+            t_playback_start=self.t_playback_start,
+            smart_turn_ms=self.smart_turn_ms,
+        )
+        self.voice_span.set(
+            stt_ms=metrics["stt_ms"],
+            batch_ms=metrics["batch_ms"],
+            smart_turn_ms=metrics["smart_turn_ms"],
+            llm_ttfb_ms=metrics["llm_ttfb_ms"],
+            tts_init_ms=metrics["tts_init_ms"],
+            total_to_audio_ms=metrics["total_to_audio_ms"],
+            provider=self.provider,
+            vad_backend=self.vad_backend,
+            turn_backend=self.turn_backend,
+            status=status,
+        )
+        if status == "ok":
+            logger.info(metrics["summary"])
+        self.voice_span.end(status=status, error=error)
+
+
+def compute_batch_wait_seconds(
+    human_count: Optional[int],
+    other_in_flight_count: int,
+    last_other_speaker_ts: Optional[float],
+    now: float,
+) -> float:
+    """Calcula la espera de consolidación multi-speaker sin penalizar al hablante en solitario."""
+    if human_count is None or other_in_flight_count > 0:
+        return 0.15
+    if last_other_speaker_ts is not None and (now - last_other_speaker_ts) < 1.5:
+        return 0.15
+    return 0.0
 
 
 def _strictest_permission_level(members, level_of, fallback: int) -> int:
@@ -526,7 +881,7 @@ class GuildVoiceManager:
         self.voice_name = VOICE_PRESETS["normal"]["voice"]
         self.voice_rate = VOICE_PRESETS["normal"]["rate"]
         self.voice_pitch = VOICE_PRESETS["normal"]["pitch"]
-        self.voice_engine = getattr(config, "VOICE_ENGINE_DEFAULT", "live")
+        self.voice_engine = getattr(config, "VOICE_ENGINE_DEFAULT", "classic")
         self.live_session: Optional[Any] = None
         try:
             from voice_engine.livekit_worker import LiveKitVoiceWorker
@@ -537,6 +892,22 @@ class GuildVoiceManager:
         self.sink: Optional[UserSpeechAudioSink] = None
         self.turn_lock = asyncio.Lock()
         self.pending_speaker_turns: List[Tuple[discord.Member, str, float]] = []
+        self._last_speaker_activity_ts: Dict[int, float] = {}
+        self._in_flight_stt_tokens: Dict[int, int] = {}
+        self._stt_token_seq: int = 0
+        self.vad_detector = VadTurnDetector(barge_in_rms_floor=BARGE_IN_RMS_FLOOR)
+        self.smart_turn = SmartTurnV3Onnx()
+        self._last_smart_turn_ms: Dict[int, int] = {}
+        self._vad_ready_lock = asyncio.Lock()
+        self._active_turn_id: int = 0
+        self._turn_next_seq: int = 0
+        self._expected_enqueue_seq: int = 0
+        self._queue_order_cond = asyncio.Condition()
+        self._active_synth_tasks: set[asyncio.Task[Any]] = set()
+        self._synth_inflight_count: int = 0
+        self._active_turn_task: Optional[asyncio.Task[Any]] = None
+        self._turn_abort_callbacks: Dict[int, Callable[[str], None]] = {}
+        self._current_playback_done_event: Optional[asyncio.Event] = None
         self.active_text_channel: Optional[discord.abc.Messageable] = None
         self.recent_image_messages: List[Tuple[float, discord.Message]] = []
 
@@ -550,7 +921,7 @@ class GuildVoiceManager:
             return True
         if not self.queue.empty():
             return True
-        if self.is_synthesizing:
+        if self.is_synthesizing or self._synth_inflight_count > 0:
             return True
         return time.time() - self.last_playback_stop_time < ACOUSTIC_ECHO_COOLDOWN_SECONDS
 
@@ -685,53 +1056,44 @@ class GuildVoiceManager:
         speech_prompt: str,
     ) -> Tuple[List[str], str]:
         """
-        Busca imágenes recientes compartidas en el canal de voz actual, canal de texto activo o servidor.
-        Retorna (image_data_urls, visual_context_prompt).
+        Busca imágenes recientes compartidas en caché local de voz y, si hace falta y hay
+        intención visual explícita, consulta historial REST del canal de voz/texto.
         """
-        visual_keywords = [
-            "mira",
-            "mirá",
-            "foto",
-            "fotos",
+        strict_visual_keywords = (
             "imagen",
             "imágenes",
             "imagenes",
-            "esto",
-            "esta",
-            "este",
-            "opción",
-            "opcion",
-            "cuál",
-            "cual",
+            "foto",
+            "fotos",
+            "captura",
+            "screenshot",
+            "pantalla",
             "ves",
-            "vestido",
-            "corona",
             "dibujo",
             "diseño",
             "diseños",
-            "screenshot",
-            "captura",
-            "pantalla",
             "outfit",
-            "ropa",
-            "color",
-            "fondo",
             "avatar",
-        ]
+            "mira",
+            "mirá",
+        )
         p_lower = speech_prompt.lower()
-        has_visual_keyword = any(re.search(rf"\b{k}\b", p_lower) for k in visual_keywords)
+        has_visual_keyword = any(re.search(rf"\b{k}\b", p_lower) for k in strict_visual_keywords)
         lookback_sec = 600.0 if has_visual_keyword else 240.0
 
-        candidate_channels: List[discord.abc.Messageable] = []
-        if member.voice and member.voice.channel:
-            candidate_channels.append(member.voice.channel)
-        if self.active_text_channel and self.active_text_channel not in candidate_channels:
-            candidate_channels.append(self.active_text_channel)
-
         now = time.time()
-        collected_images = await self._collect_images_from_channels(candidate_channels, now, lookback_sec)
-        if not collected_images and self.recent_image_messages:
+        collected_images: List[Dict[str, Any]] = []
+        if self.recent_image_messages:
             collected_images = self._collect_images_from_buffer(self.recent_image_messages, now, lookback_sec)
+
+        if not collected_images and has_visual_keyword:
+            candidate_channels: List[discord.abc.Messageable] = []
+            member_voice = getattr(member, "voice", None)
+            if member_voice and getattr(member_voice, "channel", None):
+                candidate_channels.append(member_voice.channel)
+            if self.active_text_channel and self.active_text_channel not in candidate_channels:
+                candidate_channels.append(self.active_text_channel)
+            collected_images = await self._collect_images_from_channels(candidate_channels, now, lookback_sec)
 
         if not collected_images:
             return [], ""
@@ -951,9 +1313,31 @@ class GuildVoiceManager:
 
         return on_trans, on_turn_complete
 
+    async def _fallback_to_classic(self, reason: str) -> None:
+        """Cambia el motor de voz a Classic (Whisper + EdgeTTS) si Gemini Live falla de forma fatal."""
+        self.stop_live_session()
+        if self.voice_engine == "classic":
+            return
+        self.voice_engine = "classic"
+        await self.start_worker()
+        _track_voice_task(asyncio.create_task(self.ensure_vad_ready()))
+        logger.warning(
+            f"🔄 [Voice Fallback] Gemini Live detenido ({reason}). Cambiado automáticamente a Classic (Whisper + EdgeTTS)."
+        )
+        if self.active_text_channel:
+            with contextlib.suppress(Exception):
+                await self.active_text_channel.send(
+                    "⚠️ **Gemini Live no disponible** (créditos/sesión agotados). "
+                    "Cambié automáticamente al modo **Classic (Whisper STT + EdgeTTS)** para seguir escuchando en la llamada."
+                )
+
+    def _on_live_fatal_error(self, exc: Exception) -> None:
+        _track_voice_task(asyncio.create_task(self._fallback_to_classic(str(exc))))
+
     async def start_live_session(self, vc: discord.VoiceClient):
         if not GeminiLiveSession or not getattr(config, "GEMINI_LIVE_API_KEY", ""):
-            logger.error("❌ Gemini Live no está disponible o falta GEMINI_LIVE_API_KEY en configuración.")
+            logger.warning("⚠️ Gemini Live sin API key o SDK: cambiando a modo Classic (Whisper + EdgeTTS).")
+            await self._fallback_to_classic("Falta GEMINI_LIVE_API_KEY o SDK")
             return
 
         self.stop_live_session()
@@ -994,6 +1378,7 @@ class GuildVoiceManager:
             on_transcription=on_trans,
             on_interrupted=on_interrupt,
             on_turn_complete=on_turn_complete,
+            on_fatal_error=self._on_live_fatal_error,
             permission_level=live_permission_level,
         )
         self.live_session.start()
@@ -1032,108 +1417,365 @@ class GuildVoiceManager:
             return
         self.current_task = asyncio.create_task(self._worker_loop())
 
+    async def _cleanup_queue_item_resources(
+        self,
+        item: QueueAudioItem,
+        audio_source: Any = None,
+        abort_reason: Optional[str] = None,
+    ) -> None:
+        if abort_reason and item.on_abort is not None:
+            with contextlib.suppress(Exception):
+                item.on_abort(abort_reason)
+        if audio_source is not None and hasattr(audio_source, "cleanup"):
+            with contextlib.suppress(Exception):
+                audio_source.cleanup()
+        if hasattr(item.payload, "close"):
+            with contextlib.suppress(Exception):
+                item.payload.close()
+        elif item.cleanup:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(Path(item.payload).unlink, missing_ok=True)
+
+    def _prepare_vc_for_playback(self, vc: Any) -> None:
+        if vc.is_playing():
+            if self.live_session and getattr(vc, "source", None) is self.live_session.audio_source:
+                self.stop_live_session()
+                self.voice_engine = "classic"
+            else:
+                vc.stop()
+
     async def _worker_loop(self):
         while True:
-            audio_path, cleanup = await self.queue.get()
+            raw_item = await self.queue.get()
+            item = (
+                raw_item
+                if isinstance(raw_item, QueueAudioItem)
+                else QueueAudioItem(payload=raw_item[0], turn_id=self._active_turn_id, cleanup=bool(raw_item[1]))
+            )
+            audio_source = None
+            aborted_reason: Optional[str] = None
             try:
+                if item.turn_id != self._active_turn_id:
+                    aborted_reason = "stale"
+                    continue
                 guild = self.bot.get_guild(self.guild_id)
                 if not guild or not guild.voice_client or not guild.voice_client.is_connected():
-                    if cleanup:
-                        with contextlib.suppress(Exception):
-                            await asyncio.to_thread(Path(audio_path).unlink, missing_ok=True)
-                    self.queue.task_done()
+                    aborted_reason = "disconnected"
                     continue
 
                 vc = guild.voice_client
                 done_event = asyncio.Event()
+                self._current_playback_done_event = done_event
+                worker_loop = asyncio.get_running_loop()
 
-                def after_playback(err, ev: asyncio.Event = done_event):
+                def after_playback(
+                    err,
+                    ev: asyncio.Event = done_event,
+                    loop: asyncio.AbstractEventLoop = worker_loop,
+                ):
                     if err:
                         logger.error(f"Error en reproducción de audio ({self.guild_id}): {err}")
-                    self.bot.loop.call_soon_threadsafe(ev.set)
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(ev.set)
 
                 self.is_playing = True
-                audio_source = discord.FFmpegPCMAudio(audio_path)
-                vc.play(audio_source, after=after_playback)
+                self._prepare_vc_for_playback(vc)
 
+                if hasattr(item.payload, "build_source"):
+                    audio_source = item.payload.build_source()
+                else:
+                    audio_source = discord.FFmpegPCMAudio(item.payload)
+
+                vc.play(audio_source, after=after_playback)
+                if item.on_first_play is not None:
+                    with contextlib.suppress(Exception):
+                        item.on_first_play()
                 await done_event.wait()
+            except asyncio.CancelledError:
+                aborted_reason = "cancelled"
+                raise
             except Exception as e:
+                aborted_reason = f"error:{e.__class__.__name__}"
                 logger.error(f"Excepción en Voice Worker ({self.guild_id}): {e}")
             finally:
+                self._current_playback_done_event = None
                 self.is_playing = False
-                self.last_playback_stop_time = time.time()
-                if cleanup:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(Path(audio_path).unlink, missing_ok=True)
+                if item.turn_id == self._active_turn_id and aborted_reason is None:
+                    self.last_playback_stop_time = time.time()
+                await self._cleanup_queue_item_resources(item, audio_source=audio_source, abort_reason=aborted_reason)
                 self.queue.task_done()
 
-    async def add_tts_speech(
-        self, text: str, voice: Optional[str] = None, rate: Optional[str] = None, pitch: Optional[str] = None
-    ):
-        if not edge_tts:
-            logger.error("edge-tts no está instalado.")
-            return False
+    def _resolve_tts_voice_params(
+        self, voice: Optional[str], rate: Optional[str], pitch: Optional[str]
+    ) -> Tuple[str, str, str]:
+        selected_voice = voice or self.voice_name
+        if selected_voice.lower() in POPULAR_VOICES:
+            selected_voice = POPULAR_VOICES[selected_voice.lower()]
+        return selected_voice, (rate or self.voice_rate), (pitch or self.voice_pitch)
 
+    async def add_tts_speech(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        pitch: Optional[str] = None,
+        *,
+        turn_id: Optional[int] = None,
+        on_tts_first_chunk: Optional[Callable[[], None]] = None,
+        on_first_play: Optional[Callable[[], None]] = None,
+        on_abort: Optional[Callable[[str], None]] = None,
+    ):
         clean = clean_text_for_tts(text)
         if not clean:
             return False
 
-        self.record_spoken_phrase(clean)
+        eff_turn_id = self._active_turn_id if turn_id is None else turn_id
+        if eff_turn_id != self._active_turn_id:
+            return False
 
-        selected_voice = voice or self.voice_name
-        if selected_voice.lower() in POPULAR_VOICES:
-            selected_voice = POPULAR_VOICES[selected_voice.lower()]
-
-        selected_rate = rate or self.voice_rate
-        selected_pitch = pitch or self.voice_pitch
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as fp:
-            tmp_path = fp.name
-
+        selected_voice, selected_rate, selected_pitch = self._resolve_tts_voice_params(voice, rate, pitch)
+        spec = None
+        enqueued = False
+        self._synth_inflight_count += 1
         self.is_synthesizing = True
         try:
-            communicate = edge_tts.Communicate(clean, selected_voice, rate=selected_rate, pitch=selected_pitch)
-            await communicate.save(tmp_path)
+            spec = await synthesize_tts_stream_source(
+                clean,
+                selected_voice,
+                rate=selected_rate,
+                pitch=selected_pitch,
+            )
+            if spec is not None and on_tts_first_chunk is not None:
+                with contextlib.suppress(Exception):
+                    on_tts_first_chunk()
+            if spec is None or eff_turn_id != self._active_turn_id:
+                return False
 
+            self.record_spoken_phrase(clean)
             await self.start_worker()
-            await self.queue.put((tmp_path, True))
+            await self.queue.put(
+                QueueAudioItem(
+                    payload=spec,
+                    turn_id=eff_turn_id,
+                    on_first_play=on_first_play,
+                    on_abort=on_abort,
+                )
+            )
+            enqueued = True
             return True
         except Exception as e:
             logger.error(f"Error sintetizando voz: {e}")
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(Path(tmp_path).unlink, missing_ok=True)
             return False
         finally:
-            self.is_synthesizing = False
+            if spec is not None and not enqueued:
+                with contextlib.suppress(Exception):
+                    spec.close()
+            if eff_turn_id == self._active_turn_id:
+                self._synth_inflight_count = max(0, self._synth_inflight_count - 1)
+                self.is_synthesizing = self._synth_inflight_count > 0
 
-    def _dispatch_subsequent_speech(self, sentences: List[str], voice: Optional[str]) -> None:
+    async def _enqueue_streaming_sentence(
+        self,
+        captured_turn_id: int,
+        sentence_text: str,
+        *,
+        seq: Optional[int] = None,
+        already_counted: bool = False,
+        on_tts_first_chunk: Optional[Callable[[], None]] = None,
+        on_first_play: Optional[Callable[[], None]] = None,
+        on_abort: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        if captured_turn_id != self._active_turn_id:
+            return False
+
+        clean_s = clean_text_for_tts(sentence_text)
+        if not clean_s:
+            if already_counted and captured_turn_id == self._active_turn_id:
+                self._synth_inflight_count = max(0, self._synth_inflight_count - 1)
+            return False
+
+        if seq is None:
+            seq = self._turn_next_seq
+            self._turn_next_seq += 1
+        if not already_counted:
+            self._synth_inflight_count += 1
+
+        cur_task: Optional[asyncio.Task[Any]] = None
+        with contextlib.suppress(RuntimeError):
+            cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._active_synth_tasks.add(cur_task)
+
+        selected_voice, selected_rate, selected_pitch = self._resolve_tts_voice_params(None, None, None)
+        spec = None
+        enqueued = False
+        try:
+            try:
+                spec = await synthesize_tts_stream_source(
+                    clean_s,
+                    selected_voice,
+                    rate=selected_rate,
+                    pitch=selected_pitch,
+                )
+            except Exception as exc:
+                logger.error(f"Error sintetizando sentencia streaming: {exc}")
+                spec = None
+
+            if spec is not None and on_tts_first_chunk is not None:
+                with contextlib.suppress(Exception):
+                    on_tts_first_chunk()
+
+            async with self._queue_order_cond:
+                while seq != self._expected_enqueue_seq and captured_turn_id == self._active_turn_id:
+                    await self._queue_order_cond.wait()
+
+                if captured_turn_id == self._active_turn_id:
+                    self._expected_enqueue_seq += 1
+                    if spec is not None:
+                        self.record_spoken_phrase(clean_s)
+                        await self.start_worker()
+                        await self.queue.put(
+                            QueueAudioItem(
+                                payload=spec,
+                                turn_id=captured_turn_id,
+                                on_first_play=on_first_play,
+                                on_abort=on_abort,
+                            )
+                        )
+                        enqueued = True
+                    self._queue_order_cond.notify_all()
+            return enqueued
+        finally:
+            if cur_task is not None:
+                self._active_synth_tasks.discard(cur_task)
+            if spec is not None and not enqueued:
+                with contextlib.suppress(Exception):
+                    spec.close()
+            if captured_turn_id == self._active_turn_id:
+                self._synth_inflight_count = max(0, self._synth_inflight_count - 1)
+
+    def _schedule_streaming_sentence(
+        self,
+        captured_turn_id: int,
+        sentence_text: str,
+        *,
+        on_tts_first_chunk: Optional[Callable[[], None]] = None,
+        on_first_play: Optional[Callable[[], None]] = None,
+        on_abort: Optional[Callable[[str], None]] = None,
+    ) -> Optional[asyncio.Task[bool]]:
+        if captured_turn_id != self._active_turn_id:
+            return None
+        clean_s = clean_text_for_tts(sentence_text)
+        if not clean_s:
+            return None
+        seq = self._turn_next_seq
+        self._turn_next_seq += 1
+        self._synth_inflight_count += 1
+        task = asyncio.create_task(
+            self._enqueue_streaming_sentence(
+                captured_turn_id,
+                clean_s,
+                seq=seq,
+                already_counted=True,
+                on_tts_first_chunk=on_tts_first_chunk,
+                on_first_play=on_first_play,
+                on_abort=on_abort,
+            )
+        )
+        self._active_synth_tasks.add(task)
+        task.add_done_callback(self._active_synth_tasks.discard)
+        return task
+
+    def _dispatch_subsequent_speech(
+        self,
+        sentences: List[str],
+        voice: Optional[str],
+        *,
+        captured_turn_id: Optional[int] = None,
+        on_tts_first_chunk: Optional[Callable[[], None]] = None,
+        on_first_play: Optional[Callable[[], None]] = None,
+        on_abort: Optional[Callable[[str], None]] = None,
+        fallback_needed: bool = False,
+    ) -> None:
+        target_turn = self._active_turn_id if captured_turn_id is None else captured_turn_id
+
         async def _synthesize_subsequent():
+            any_enqueued = not fallback_needed
             for s in sentences:
-                await self.add_tts_speech(s, voice)
+                if target_turn != self._active_turn_id:
+                    break
+                ok = await self.add_tts_speech(
+                    s,
+                    voice,
+                    turn_id=target_turn,
+                    on_tts_first_chunk=on_tts_first_chunk,
+                    on_first_play=on_first_play,
+                    on_abort=on_abort,
+                )
+                if ok:
+                    any_enqueued = True
+            if not any_enqueued and on_abort is not None:
+                with contextlib.suppress(Exception):
+                    on_abort("aborted" if target_turn != self._active_turn_id else "empty")
 
         task = asyncio.create_task(_synthesize_subsequent())
+        self._active_synth_tasks.add(task)
+        task.add_done_callback(self._active_synth_tasks.discard)
         if self.sink:
             self.sink._speech_tasks.add(task)
             task.add_done_callback(self.sink._speech_tasks.discard)
 
-    async def enqueue_sentences(self, text: str, voice: Optional[str] = None) -> bool:
+    async def enqueue_sentences(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        *,
+        turn_id: Optional[int] = None,
+        on_tts_first_chunk: Optional[Callable[[], None]] = None,
+        on_first_play: Optional[Callable[[], None]] = None,
+        on_abort: Optional[Callable[[str], None]] = None,
+    ) -> bool:
         """
         Sintetiza texto dividiéndolo en oraciones para reproducción anticipada (Early Audio Playback).
-        La primera oración arranca el reproductor de inmediato (<200ms), mientras las restantes
-        se sintetizan y encolan en segundo plano sin pausas perceptibles.
+        La primera oración arranca el reproductor de inmediato, mientras las restantes se sintetizan en paralelo.
         """
         clean = clean_text_for_tts(text)
         if not clean:
             return False
 
+        captured_turn_id = self._active_turn_id if turn_id is None else turn_id
         self.record_spoken_phrase(clean)
         sentences = _group_into_sentences(clean)
-        if not sentences:
-            return await self.add_tts_speech(clean, voice)
+        if not sentences or len(sentences) == 1:
+            target = sentences[0] if sentences else clean
+            return await self.add_tts_speech(
+                target,
+                voice,
+                turn_id=captured_turn_id,
+                on_tts_first_chunk=on_tts_first_chunk,
+                on_first_play=on_first_play,
+                on_abort=on_abort,
+            )
 
-        first_ok = await self.add_tts_speech(sentences[0], voice)
-        if len(sentences) > 1:
-            self._dispatch_subsequent_speech(sentences[1:], voice)
+        first_ok = await self.add_tts_speech(
+            sentences[0],
+            voice,
+            turn_id=captured_turn_id,
+            on_tts_first_chunk=on_tts_first_chunk,
+            on_first_play=on_first_play,
+            on_abort=on_abort,
+        )
+        if captured_turn_id == self._active_turn_id:
+            self._dispatch_subsequent_speech(
+                sentences[1:],
+                voice,
+                captured_turn_id=captured_turn_id,
+                on_tts_first_chunk=None if first_ok else on_tts_first_chunk,
+                on_first_play=None if first_ok else on_first_play,
+                on_abort=None if first_ok else on_abort,
+                fallback_needed=not first_ok,
+            )
+            return True
 
         return first_ok
 
@@ -1150,7 +1792,6 @@ class GuildVoiceManager:
             return None
 
         clean_prompt = transcription.strip()
-        lower_prompt = clean_prompt.lower()
         logger.info(f'📝 [Whisper Transcripción] {member.display_name}: "{clean_prompt}"')
 
         is_echo, echo_ratio, matched_phrase = self.is_acoustic_self_echo(clean_prompt)
@@ -1162,22 +1803,7 @@ class GuildVoiceManager:
             )
             return None
 
-        hallucination_triggers = (
-            "gracias por ver",
-            "gracias por su atención",
-            "suscríbete",
-            "suscribete",
-            "subtítulos",
-            "subtitulos",
-            "unintelligible",
-            "thank you for watching",
-            "gracias.",
-            "gracias",
-            "...",
-            "you",
-            "amara.org",
-        )
-        if len(lower_prompt) < 35 and any(h in lower_prompt for h in hallucination_triggers):
+        if not is_meaningful_voice_transcript(clean_prompt):
             logger.debug(f"Descartada alucinación de Whisper: '{clean_prompt}'")
             return None
 
@@ -1197,6 +1823,132 @@ class GuildVoiceManager:
 
         return clean_prompt, target_prompt
 
+    async def ensure_vad_ready(self) -> None:
+        """Verifica o descarga modelos ONNX de Silero VAD v5.1.2 y SmartTurn v3.2 sin bloquear el loop."""
+        async with self._vad_ready_lock:
+            if not self.vad_detector.vad.is_onnx_loaded:
+                vad_path = await asyncio.to_thread(ensure_silero_vad_model, auto_download=True)
+                if vad_path is not None:
+                    loaded_vad = await asyncio.to_thread(SileroVadOnnx, vad_path)
+                    if loaded_vad.is_onnx_loaded:
+                        self.vad_detector.upgrade_vad(loaded_vad)
+            if not self.smart_turn.is_onnx_loaded:
+                turn_path = await asyncio.to_thread(ensure_smart_turn_model, auto_download=True)
+                if turn_path is not None:
+                    loaded_turn = await asyncio.to_thread(SmartTurnV3Onnx, turn_path)
+                    if loaded_turn.is_onnx_loaded:
+                        self.smart_turn = loaded_turn
+
+    async def _wake_queue_order_cond(self) -> None:
+        async with self._queue_order_cond:
+            self._queue_order_cond.notify_all()
+
+    def _abort_audio_pipeline(self, *, abort_reason: str = "aborted") -> None:
+        self._active_turn_id += 1
+        self._turn_next_seq = 0
+        self._expected_enqueue_seq = 0
+
+        running_task = None
+        with contextlib.suppress(RuntimeError):
+            running_task = asyncio.current_task()
+
+        if self._active_turn_task is not None and not self._active_turn_task.done():
+            if self._active_turn_task is not running_task:
+                self._active_turn_task.cancel()
+        self._active_turn_task = None
+
+        for stask in list(self._active_synth_tasks):
+            if not stask.done() and stask is not running_task:
+                stask.cancel()
+        self._active_synth_tasks.clear()
+
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            if not loop.is_closed():
+                _track_voice_task(loop.create_task(self._wake_queue_order_cond()))
+
+        while not self.queue.empty():
+            try:
+                queued = self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                payload = queued.payload if isinstance(queued, QueueAudioItem) else queued[0]
+                if isinstance(queued, QueueAudioItem) and queued.on_abort is not None:
+                    with contextlib.suppress(Exception):
+                        queued.on_abort(abort_reason)
+                if hasattr(payload, "close"):
+                    with contextlib.suppress(Exception):
+                        payload.close()
+            finally:
+                self.queue.task_done()
+
+        done_ev = self._current_playback_done_event
+        if done_ev is not None:
+            done_ev.set()
+
+        guild = self.bot.get_guild(self.guild_id)
+        vc = guild.voice_client if guild else None
+        if vc:
+            with contextlib.suppress(Exception):
+                vc.stop()
+
+        self.is_playing = False
+        self.is_synthesizing = False
+        self._synth_inflight_count = 0
+        self.last_playback_stop_time = 0.0
+
+        pending_cbs = getattr(self, "_turn_abort_callbacks", None)
+        if isinstance(pending_cbs, dict) and pending_cbs:
+            for cb in list(pending_cbs.values()):
+                with contextlib.suppress(Exception):
+                    cb(abort_reason)
+            pending_cbs.clear()
+
+    def interrupt_playback_for_barge_in(self, uid: int, pre_roll_pcm: bytes) -> None:
+        """Interrumpe audio activo del bot al detectar habla sostenida del usuario e inyecta pre-roll."""
+        self._abort_audio_pipeline(abort_reason="barge_in")
+        if self.sink and self.sink.is_running:
+            self.sink.buffers[uid] = bytearray(pre_roll_pcm)
+            now_ts = time.time()
+            self.sink.last_audio_time[uid] = now_ts
+            self._last_speaker_activity_ts[uid] = now_ts
+
+    async def _teardown_voice_session(
+        self,
+        *,
+        disconnect: bool = True,
+        stop_sink: bool = True,
+        cancel_worker: bool = True,
+        vc_override: Any = None,
+    ) -> None:
+        self.stop_live_session()
+        self.pending_speaker_turns.clear()
+        self._abort_audio_pipeline(abort_reason="teardown")
+
+        running_task = None
+        with contextlib.suppress(RuntimeError):
+            running_task = asyncio.current_task()
+
+        if stop_sink and self.sink:
+            for st in list(getattr(self.sink, "_speech_tasks", ())):
+                if not st.done() and st is not running_task:
+                    st.cancel()
+            self.sink.stop()
+
+        if cancel_worker and self.current_task and not self.current_task.done():
+            if self.current_task is not running_task:
+                self.current_task.cancel()
+
+        guild = self.bot.get_guild(self.guild_id)
+        vc = vc_override or (guild.voice_client if guild else None)
+        if vc:
+            with contextlib.suppress(Exception):
+                vc.stop()
+            if disconnect:
+                with contextlib.suppress(Exception):
+                    await vc.disconnect(force=True)
+
     @staticmethod
     def _consolidate_speech_batch(batch: list, clean_prompt: str) -> dict:
         if len(batch) == 1:
@@ -1206,12 +1958,14 @@ class GuildVoiceManager:
                 "speaker_id": cur_member.id,
                 "channel_member": cur_member,
                 "effective_target_prompt": cur_prompt,
+                "raw_transcript": clean_prompt,
                 "embed_author_name": f'{cur_member.display_name}: "{clean_prompt}"',
                 "avatar_url": cur_member.display_avatar.url,
             }
         names = [m.display_name for m, _, _ in batch]
         unique_names = list(dict.fromkeys(names))
         dialogue_lines = [f'- {m.display_name}: "{p}"' for m, p, _ in batch]
+        raw_joined = " ".join(p for _, p, _ in batch)
         effective_prompt = (
             "[🎙️ Intervenciones casi simultáneas de varios participantes en la llamada]:\n"
             + "\n".join(dialogue_lines)
@@ -1223,22 +1977,100 @@ class GuildVoiceManager:
             "speaker_id": batch[0][0].id,
             "channel_member": batch[0][0],
             "effective_target_prompt": effective_prompt,
+            "raw_transcript": raw_joined,
             "embed_author_name": f"{', '.join(unique_names)} (intervenciones simultáneas)",
             "avatar_url": batch[0][0].display_avatar.url,
         }
 
-    async def _run_voice_agent_turn(self, turn_info: dict) -> None:
+    def _resolve_shared_call_permission(self, speaker_id: int, get_user_permission_level) -> int:
+        base_perm = get_user_permission_level(speaker_id)
+        guild = self.bot.get_guild(self.guild_id)
+        vc = guild.voice_client if guild else None
+        members = getattr(getattr(vc, "channel", None), "members", None)
+        if isinstance(members, list | tuple | set) and members:
+            return _strictest_permission_level(members, get_user_permission_level, fallback=base_perm)
+        return base_perm
+
+    def _register_turn_abort(self, turn_id: int, cb: Callable[[str], None]) -> None:
+        callbacks = getattr(self, "_turn_abort_callbacks", None)
+        if isinstance(callbacks, dict):
+            callbacks[turn_id] = cb
+
+    def _unregister_turn_abort(self, turn_id: Optional[int], cb: Optional[Callable[[str], None]] = None) -> None:
+        if turn_id is None:
+            return
+        callbacks = getattr(self, "_turn_abort_callbacks", None)
+        if isinstance(callbacks, dict) and (cb is None or callbacks.get(turn_id) is cb):
+            callbacks.pop(turn_id, None)
+
+    async def _send_voice_transcript_embed(self, response: str, turn_info: dict) -> None:
+        if not response or not self.active_text_channel:
+            return
         try:
-            from orion_bot import get_user_permission_level, run_agent_loop
+            embed = discord.Embed(description=response[:1200] + ("..." if len(response) > 1200 else ""), color=0x3498DB)
+            embed.set_author(name=turn_info["embed_author_name"], icon_url=turn_info["avatar_url"])
+            embed.set_footer(
+                text=f"Voz: {self.voice_name.split('-')[2] if '-' in self.voice_name else self.voice_name}"
+            )
+            await self.active_text_channel.send(embed=embed)
+        except Exception as te:
+            logger.warning(f"No se pudo enviar embed de voz a texto: {te}")
+
+    async def _pop_coalesced_voice_batch(
+        self,
+        member: discord.Member,
+        target_prompt: str,
+        clean_prompt: str,
+        other_in_flight_count: int,
+    ) -> Optional[dict]:
+        async with self.turn_lock:
+            if not any(m.id == member.id and p == target_prompt for m, p, _ in self.pending_speaker_turns):
+                logger.debug(f"Turno de voz de {member.display_name} ya consolidado en batch multi-speaker.")
+                return None
+
+            guild = self.bot.get_guild(self.guild_id)
+            vc = guild.voice_client if guild else None
+            members = getattr(getattr(vc, "channel", None), "members", None)
+            human_count = (
+                sum(1 for m in members if not getattr(m, "bot", False))
+                if isinstance(members, list | tuple | set)
+                else None
+            )
+            now = time.time()
+            last_other_ts = max(
+                (ts for u, ts in self._last_speaker_activity_ts.items() if u != member.id), default=None
+            )
+            wait_sec = compute_batch_wait_seconds(human_count, other_in_flight_count, last_other_ts, now)
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec)
+            batch = list(self.pending_speaker_turns)
+            self.pending_speaker_turns.clear()
+            if not batch:
+                return None
+            return self._consolidate_speech_batch(batch, clean_prompt)
+
+    async def _run_voice_agent_turn(self, turn_info: dict, *, tracker: Optional[_VoiceTurnTracker] = None) -> str:
+        captured_turn_id = self._active_turn_id
+        turn_synth_tasks: List[asyncio.Task[bool]] = []
+        streamed_sentence_count = 0
+        response = ""
+        try:
+            from orion_bot import get_user_permission_level, router, run_agent_loop
 
             speaker_id = turn_info["speaker_id"]
             speaker_display = turn_info["speaker_display"]
             channel_member = turn_info["channel_member"]
             effective_target_prompt = turn_info["effective_target_prompt"]
+            raw_lower = turn_info.get("raw_transcript", effective_target_prompt).lower()
 
-            get_user_permission_level(speaker_id)
+            if any(trig in raw_lower for trig in LEAVE_TRIGGER_PHRASES):
+                logger.info(f"🚪 [Classic Voice Intent Watcher] Trigger de salida detectado: '{raw_lower[:80]}'")
+                await self._teardown_voice_session(disconnect=True, stop_sink=True, cancel_worker=True)
+                return "aborted"
+
+            shared_perm = self._resolve_shared_call_permission(speaker_id, get_user_permission_level)
             channel_for_agent = self.active_text_channel or (
-                channel_member.voice.channel if channel_member.voice else None
+                member_voice.channel if (member_voice := getattr(channel_member, "voice", None)) else None
             )
 
             image_urls, visual_context = await self.find_recent_voice_images(channel_member, effective_target_prompt)
@@ -1247,83 +2079,203 @@ class GuildVoiceManager:
                     f"👁️ [Visión Multimodal en Voz] Inyectando {len(image_urls)} imagen(es) para {speaker_display}"
                 )
 
-            effective_prompt = (
-                f"{effective_target_prompt}\n{visual_context}" if visual_context else effective_target_prompt
+            with contextlib.suppress(Exception):
+                route_info = router.route(
+                    effective_target_prompt,
+                    perm_level=shared_perm,
+                    voice_mode=True,
+                    has_images=bool(image_urls),
+                )
+                if tracker is not None:
+                    tracker.provider = (
+                        "omniroute"
+                        if (image_urls and getattr(config, "OMNIROUTE_API_KEY", ""))
+                        else route_info.get("provider")
+                    )
+
+            is_heavy_or_action = (
+                bool(image_urls)
+                or bool(router.deep_regex.search(effective_target_prompt))
+                or bool(router.voice_action_regex.search(effective_target_prompt))
             )
 
-            streamed_sentence_count = 0
+            captured_turn_id = self._active_turn_id
+            if tracker is not None:
+                tracker.turn_id = captured_turn_id
+            with contextlib.suppress(RuntimeError):
+                self._active_turn_task = asyncio.current_task()
 
             async def _on_voice_sentence(sentence: str):
                 nonlocal streamed_sentence_count
+                if captured_turn_id != self._active_turn_id:
+                    return
                 clean_s = clean_text_for_tts(sentence)
                 if clean_s:
+                    if tracker is not None:
+                        tracker.mark_llm_first_sentence()
                     streamed_sentence_count += 1
                     logger.info(f'🔊 [Early TTS Sentence #{streamed_sentence_count}] "{clean_s}"')
-                    self.record_spoken_phrase(clean_s)
-                    await self.add_tts_speech(clean_s)
+                    task = self._schedule_streaming_sentence(
+                        captured_turn_id,
+                        clean_s,
+                        on_tts_first_chunk=tracker.mark_tts_first_chunk if tracker else None,
+                        on_first_play=tracker.on_first_play if tracker else None,
+                        on_abort=tracker.on_abort if tracker else None,
+                    )
+                    if task is not None:
+                        turn_synth_tasks.append(task)
+                        if tracker is not None:
+                            tracker.handed_off_to_audio = True
+                            self._register_turn_abort(captured_turn_id, tracker.on_abort)
 
             self.is_synthesizing = True
             try:
-                response = await run_agent_loop(
-                    channel=channel_for_agent,
-                    user_message=effective_prompt,
-                    user_name=speaker_display,
-                    user_id=speaker_id,
-                    status_msg=None,
-                    is_creator_private_dm=False,
-                    image_urls=image_urls if image_urls else None,
-                    forced_provider=None,
-                    recent_channel_context=visual_context,
-                    on_sentence=_on_voice_sentence,
-                )
+                async with contextlib.AsyncExitStack() as stack:
+                    if (
+                        is_heavy_or_action
+                        and self.active_text_channel
+                        and callable(getattr(self.active_text_channel, "typing", None))
+                    ):
+                        try:
+                            cm = self.active_text_channel.typing()
+                            if hasattr(cm, "__aenter__"):
+                                await stack.enter_async_context(cm)
+                        except Exception as typing_err:
+                            logger.debug("Aviso al entrar a typing() en canal de voz: %s", typing_err)
+
+                    response = await run_agent_loop(
+                        channel=channel_for_agent,
+                        user_message=effective_target_prompt,
+                        user_name=speaker_display,
+                        user_id=speaker_id,
+                        status_msg=None,
+                        is_creator_private_dm=False,
+                        image_urls=image_urls if image_urls else None,
+                        forced_provider=None,
+                        recent_channel_context=visual_context,
+                        on_sentence=_on_voice_sentence,
+                        voice_mode=True,
+                        stream_timeout=10.0,
+                        permission_level=shared_perm,
+                        voice_preset=self.preset_name,
+                    )
             finally:
                 self.is_synthesizing = False
+                self._active_turn_task = None
 
-            if response and streamed_sentence_count == 0:
-                await self.enqueue_sentences(response)
+            synth_results = await asyncio.gather(*turn_synth_tasks, return_exceptions=True) if turn_synth_tasks else []
+            synth_enqueued = sum(1 for res in synth_results if res is True)
 
-            if response and self.active_text_channel:
-                try:
-                    embed = discord.Embed(
-                        description=response[:1200] + ("..." if len(response) > 1200 else ""), color=0x3498DB
-                    )
-                    embed.set_author(name=turn_info["embed_author_name"], icon_url=turn_info["avatar_url"])
-                    embed.set_footer(
-                        text=f"Voz: {self.voice_name.split('-')[2] if '-' in self.voice_name else self.voice_name}"
-                    )
-                    await self.active_text_channel.send(embed=embed)
-                except Exception as te:
-                    logger.warning(f"No se pudo enviar embed de voz a texto: {te}")
+            fallback_enqueued = False
+            if response and streamed_sentence_count == 0 and captured_turn_id == self._active_turn_id:
+                if tracker is not None:
+                    tracker.mark_llm_first_sentence()
+                    self._register_turn_abort(captured_turn_id, tracker.on_abort)
+                fallback_enqueued = await self.enqueue_sentences(
+                    response,
+                    turn_id=captured_turn_id,
+                    on_tts_first_chunk=tracker.mark_tts_first_chunk if tracker else None,
+                    on_first_play=tracker.on_first_play if tracker else None,
+                    on_abort=tracker.on_abort if tracker else None,
+                )
+
+            await self._send_voice_transcript_embed(response, turn_info)
+
+            if (synth_enqueued > 0 or fallback_enqueued) and captured_turn_id == self._active_turn_id:
+                if tracker is not None:
+                    tracker.handed_off_to_audio = True
+                return "handed_off"
+            return "aborted" if captured_turn_id != self._active_turn_id else "empty"
+        except asyncio.CancelledError:
+            if turn_synth_tasks:
+                await asyncio.gather(*turn_synth_tasks, return_exceptions=True)
+            return "aborted"
         except Exception as e:
             logger.error(f"Error procesando voz en el agente: {e}", exc_info=True)
+            if turn_synth_tasks:
+                synth_results = await asyncio.gather(*turn_synth_tasks, return_exceptions=True)
+                if any(res is True for res in synth_results) and captured_turn_id == self._active_turn_id:
+                    return "handed_off"
+            return "aborted" if captured_turn_id != self._active_turn_id else "error"
 
     async def handle_user_speech(self, member: discord.Member, pcm_bytes: bytes):
         """Procesa el audio recibido de un usuario: STT -> Agent Loop -> TTS."""
-        if not self.is_listening or getattr(self, "voice_engine", "classic") == "live":
+        if not self.is_listening:
+            return
+        if getattr(self, "voice_engine", "classic") == "live" and self.live_session is not None:
             return
 
-        speech_data = await self._validate_user_speech(member, pcm_bytes)
-        if not speech_data:
-            return
+        t_start = time.perf_counter()
+        smart_turn_ms = max(0, int(self._last_smart_turn_ms.pop(member.id, 0) or 0))
+        vad_backend = self.vad_detector.vad.backend_name
+        turn_backend = self.smart_turn.backend_name
+        voice_span = telemetry.start_span(
+            "voice",
+            "voice_turn",
+            caller=telemetry.hash_id(member.id),
+            vad_backend=vad_backend,
+            turn_backend=turn_backend,
+        )
+        tracker = _VoiceTurnTracker(
+            voice_span,
+            t_start=t_start,
+            smart_turn_ms=smart_turn_ms,
+            vad_backend=vad_backend,
+            turn_backend=turn_backend,
+            on_close=lambda tr: self._unregister_turn_abort(tr.turn_id, tr.on_abort),
+        )
+        close_status = "filtered"
+        close_error: Optional[BaseException] = None
 
-        clean_prompt, target_prompt = speech_data
-        logger.info(f'🚀 [Encolando Turno de Voz] {member.display_name} -> "{target_prompt}"')
-        self.pending_speaker_turns.append((member, target_prompt, time.time()))
+        self._last_speaker_activity_ts[member.id] = time.time()
+        self._stt_token_seq += 1
+        my_token = self._stt_token_seq
+        self._in_flight_stt_tokens[my_token] = member.id
+        other_in_flight_count = 0
+        try:
+            try:
+                speech_data = await self._validate_user_speech(member, pcm_bytes)
+                other_in_flight_count = sum(1 for tok in self._in_flight_stt_tokens if tok != my_token)
+            finally:
+                self._in_flight_stt_tokens.pop(my_token, None)
 
-        async with self.turn_lock:
-            if not any(m.id == member.id and p == target_prompt for m, p, _ in self.pending_speaker_turns):
-                logger.debug(f"Turno de voz de {member.display_name} ya consolidado en batch multi-speaker.")
+            if not speech_data:
+                return
+            tracker.mark_stt_done()
+
+            clean_prompt, target_prompt = speech_data
+            logger.info(f'🚀 [Encolando Turno de Voz] {member.display_name} -> "{target_prompt}"')
+            self.pending_speaker_turns.append((member, target_prompt, time.time()))
+
+            turn_info = await self._pop_coalesced_voice_batch(
+                member, target_prompt, clean_prompt, other_in_flight_count
+            )
+            if not turn_info:
                 return
 
-            await asyncio.sleep(0.45)
-            batch = list(self.pending_speaker_turns)
-            self.pending_speaker_turns.clear()
-            if not batch:
-                return
-
-            turn_info = self._consolidate_speech_batch(batch, clean_prompt)
+            tracker.mark_batch_done()
             logger.info(f"🚀 [Ejecutando Agente por Voz] Hablante(s): {turn_info['speaker_display']}")
-            await self._run_voice_agent_turn(turn_info)
+            span_token = telemetry._current_span.set(voice_span)
+            try:
+                close_status = await self._run_voice_agent_turn(turn_info, tracker=tracker)
+            finally:
+                with contextlib.suppress(ValueError):
+                    telemetry._current_span.reset(span_token)
+
+            if close_status != "handed_off":
+                tracker.handed_off_to_audio = False
+        except asyncio.CancelledError:
+            close_status = "aborted"
+            tracker.handed_off_to_audio = False
+            raise
+        except Exception as exc:
+            close_status = "error"
+            close_error = exc
+            tracker.handed_off_to_audio = False
+            raise
+        finally:
+            if not tracker.handed_off_to_audio:
+                tracker.finish(status=close_status, error=close_error)
 
 
 class VoiceCog(commands.Cog, name="Voz & TTS"):
@@ -1362,32 +2314,98 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
             if has_imgs:
                 mgr.record_recent_image_message(message)
 
-    async def _connect_to_voice(
-        self, ctx: commands.Context, target_channel: discord.VoiceChannel, mgr: GuildVoiceManager
+    @commands.Cog.listener("on_voice_state_update")
+    async def _cleanup_on_bot_disconnect(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
-        if ctx.voice_client:
-            if ctx.voice_client.channel.id != target_channel.id:
-                await ctx.voice_client.move_to(target_channel)
-                await ctx.reply(f"🔊 Me moví al canal de voz **{target_channel.name}**.")
-            else:
-                await ctx.reply(f"🔊 Ya estoy conectado a **{target_channel.name}**.")
+        """Limpia sesión Live y receptor de audio si desconectan a Orion del canal de voz."""
+        if not self.bot.user or member.id != self.bot.user.id:
             return
+        if before.channel is not None and after.channel is None:
+            vc = getattr(member.guild, "voice_client", None)
+            if vc and vc.is_connected():
+                return
+            mgr = self.managers.get(member.guild.id)
+            if mgr:
+                await mgr._teardown_voice_session(disconnect=False, stop_sink=True, cancel_worker=True)
 
-        connect_cls = voice_recv.VoiceRecvClient if voice_recv else None
-        vc = await target_channel.connect(cls=connect_cls) if connect_cls else await target_channel.connect()
+    async def ensure_connected_and_listening(
+        self,
+        guild: discord.Guild,
+        target_channel: discord.VoiceChannel,
+        active_text_channel: Optional[discord.abc.Messageable] = None,
+    ) -> Tuple[Any, GuildVoiceManager, str]:
+        """Conecta o actualiza el VoiceClient garantizando VoiceRecvClient + UserSpeechAudioSink activos."""
+        mgr = self.get_manager(guild.id)
+        if active_text_channel is not None:
+            mgr.active_text_channel = active_text_channel
+        elif mgr.active_text_channel is None:
+            mgr.active_text_channel = target_channel
+
+        connect_cls = _resolve_voice_recv_cls()
+        vc = getattr(guild, "voice_client", None)
+        status = "connected"
+
+        if vc is not None and vc.is_connected():
+            if connect_cls is not None and not hasattr(vc, "listen"):
+                mgr.stop_live_session()
+                if mgr.sink:
+                    mgr.sink.stop()
+                await vc.disconnect(force=True)
+                vc = None
+                status = "upgraded"
+            elif getattr(getattr(vc, "channel", None), "id", None) != target_channel.id:
+                await vc.move_to(target_channel)
+                status = "moved"
+            else:
+                status = "already"
+
+        if vc is None or not vc.is_connected():
+            vc = await target_channel.connect(cls=connect_cls) if connect_cls else await target_channel.connect()
 
         await mgr.start_worker()
 
         if voice_recv and hasattr(vc, "listen"):
-            mgr.sink = UserSpeechAudioSink(mgr)
-            vc.listen(mgr.sink)
-            mgr.sink.start_watcher()
+            already_listening = bool(hasattr(vc, "is_listening") and vc.is_listening())
+            if not already_listening:
+                if mgr.sink:
+                    mgr.sink.stop()
+                mgr.sink = UserSpeechAudioSink(mgr)
+                vc.listen(mgr.sink)
+                mgr.sink.start_watcher()
+                if status == "already":
+                    status = "listening_reattached"
+            elif mgr.sink:
+                mgr.sink.start_watcher()
 
-        if mgr.voice_engine == "live":
+        if mgr.voice_engine == "live" and mgr.live_session is None:
             await mgr.start_live_session(vc)
+        elif mgr.voice_engine == "classic":
+            _track_voice_task(asyncio.create_task(mgr.ensure_vad_ready()))
+
+        return vc, mgr, status
+
+    async def _connect_to_voice(
+        self, ctx: commands.Context, target_channel: discord.VoiceChannel, mgr: GuildVoiceManager
+    ) -> None:
+        _, mgr, status = await self.ensure_connected_and_listening(
+            ctx.guild,
+            target_channel,
+            active_text_channel=mgr.active_text_channel,
+        )
+        if status == "moved":
+            await ctx.reply(
+                f"🔊 Me moví al canal de voz **{target_channel.name}** (escucha activa, motor `{mgr.voice_engine}`)."
+            )
+            return
+        if status == "already":
+            await ctx.reply(
+                f"🔊 Ya estoy conectado a **{target_channel.name}** con escucha activa (Modo: `{mgr.listen_mode}`, motor: `{mgr.voice_engine}`)."
+            )
+            return
 
         await ctx.reply(
-            f'🎙️ **Conectado a {target_channel.name}**\n🟢 Escucha de micrófono **Activa** (Modo: `{mgr.listen_mode}`).\n💡 Di *"Orion, [tu pregunta]"* para hablar conmigo directamente.'
+            f'🎙️ **Conectado a {target_channel.name}**\n🟢 Escucha de micrófono **Activa** (Modo: `{mgr.listen_mode}`, Motor: `{mgr.voice_engine}`).\n💡 Di *"Orion, [tu pregunta]"* para hablar conmigo directamente.'
         )
 
     @commands.hybrid_command(
@@ -1432,12 +2450,14 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
             channel_name = ctx.voice_client.channel.name
             if ctx.guild.id in self.managers:
                 mgr = self.managers[ctx.guild.id]
-                mgr.stop_live_session()
-                if mgr.sink:
-                    mgr.sink.stop()
-                if mgr.current_task and not mgr.current_task.done():
-                    mgr.current_task.cancel()
-            await ctx.voice_client.disconnect(force=True)
+                await mgr._teardown_voice_session(
+                    disconnect=True,
+                    stop_sink=True,
+                    cancel_worker=True,
+                    vc_override=ctx.voice_client,
+                )
+            else:
+                await ctx.voice_client.disconnect(force=True)
             await ctx.reply(f"👋 Desconectado de **{channel_name}**.")
         else:
             await ctx.reply("❌ No estoy conectado a ningún canal de voz.", ephemeral=True)
@@ -1458,16 +2478,10 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
         mgr = self.get_manager(ctx.guild.id)
         if not ctx.voice_client:
             if ctx.author.voice and ctx.author.voice.channel:
-                connect_cls = voice_recv.VoiceRecvClient if voice_recv else None
-                if connect_cls:
-                    vc = await ctx.author.voice.channel.connect(cls=connect_cls)
-                    if hasattr(vc, "listen"):
-                        mgr.sink = UserSpeechAudioSink(mgr)
-                        vc.listen(mgr.sink)
-                        mgr.sink.start_watcher()
-                else:
-                    await ctx.author.voice.channel.connect()
-                await mgr.start_worker()
+                active_ch = ctx.channel if hasattr(ctx.channel, "history") else ctx.author.voice.channel
+                await self.ensure_connected_and_listening(
+                    ctx.guild, ctx.author.voice.channel, active_text_channel=active_ch
+                )
             else:
                 await ctx.reply("❌ Debes estar en un canal de voz o invocar `/join` primero.", ephemeral=True)
                 return
@@ -1690,6 +2704,7 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
                 if ctx.voice_client.is_playing():
                     ctx.voice_client.stop()
                 await mgr.start_worker()
+                await mgr.ensure_vad_ready()
                 await ctx.reply(
                     "🎙️ **Motor de Voz conmutado a Classic**\nModo Cascada (Whisper + LLM + EdgeTTS) activo con acceso a herramientas del sistema."
                 )

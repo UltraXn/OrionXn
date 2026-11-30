@@ -1,0 +1,657 @@
+import asyncio
+import contextlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import pytest
+
+
+def test_is_fatal_live_error_detects_depleted_credits_and_auth():
+    from voice_engine.gemini_live_bridge import is_fatal_live_error
+
+    assert is_fatal_live_error(
+        RuntimeError("APIError('1011 None. Your prepayment credits are depleted. Please go to AI Studio...')")
+    )
+    assert is_fatal_live_error(RuntimeError("403 PERMISSION_DENIED: API_KEY_INVALID"))
+    assert is_fatal_live_error(RuntimeError("401 UNAUTHENTICATED"))
+    assert not is_fatal_live_error(ConnectionResetError("1006 unexpected EOF"))
+    assert not is_fatal_live_error(TimeoutError("WebSocket ping timeout"))
+
+
+@pytest.mark.asyncio
+async def test_live_session_stops_and_calls_on_fatal_error_without_looping(monkeypatch):
+    import voice_engine.gemini_live_bridge as bridge
+    from voice_engine.gemini_live_bridge import GeminiLiveSession
+
+    fatal_errors = []
+    connect_calls = 0
+
+    class BrokenConnectCtx:
+        async def __aenter__(self):
+            nonlocal connect_calls
+            connect_calls += 1
+            raise RuntimeError("APIError('1011 None. Your prepayment credits are depleted.')")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    fake_client = MagicMock()
+    fake_client.aio.live.connect = MagicMock(return_value=BrokenConnectCtx())
+    monkeypatch.setattr(bridge.genai, "Client", lambda **kwargs: fake_client)
+
+    session = GeminiLiveSession(
+        api_key="test-key",
+        on_fatal_error=lambda exc: fatal_errors.append(str(exc)),
+    )
+    session._is_running = True
+    await session._run_session()
+
+    assert connect_calls == 1, "No debe reintentar indefinidamente ante créditos agotados"
+    assert not session._is_running
+    assert len(fatal_errors) == 1
+    assert "prepayment credits are depleted" in fatal_errors[0]
+
+
+@pytest.mark.asyncio
+async def test_manager_falls_back_to_classic_when_live_session_fails_fatally():
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_playing.return_value = False
+    guild = MagicMock()
+    guild.voice_client = vc
+    bot.get_guild.return_value = guild
+
+    mgr = GuildVoiceManager(guild_id=12345, bot=bot)
+    mgr.voice_engine = "live"
+    mgr.active_text_channel = MagicMock()
+    mgr.active_text_channel.send = AsyncMock()
+
+    with patch("cogs.voice.GeminiLiveSession") as mock_live_cls:
+        captured = {}
+
+        def make_live(**kwargs):
+            captured.update(kwargs)
+            inst = MagicMock()
+            inst.audio_source = MagicMock()
+            inst.start = MagicMock()
+            inst.stop = MagicMock()
+            return inst
+
+        mock_live_cls.side_effect = make_live
+        with patch("cogs.voice.config.GEMINI_LIVE_API_KEY", "test-key"):
+            await mgr.start_live_session(vc)
+
+        assert mgr.live_session is not None
+        vc.source = mgr.live_session.audio_source
+
+        # Simular error fatal de créditos agotados desde GeminiLiveSession
+        captured["on_fatal_error"](RuntimeError("1011 Your prepayment credits are depleted"))
+        await asyncio.sleep(0.05)
+
+    assert mgr.voice_engine == "classic"
+    assert mgr.live_session is None
+    vc.stop.assert_called_once()
+    assert mgr.current_task is not None
+    mgr.active_text_channel.send.assert_awaited_once()
+
+
+def test_sink_falls_back_to_classic_buffer_when_live_session_is_missing_and_accepts_user():
+    from cogs.voice import UserSpeechAudioSink
+
+    manager = SimpleNamespace(voice_engine="live", live_session=None, is_actively_speaking=False)
+    sink = UserSpeechAudioSink(manager)
+
+    user = MagicMock(spec=discord.User)
+    user.id = 777
+    user.bot = False
+    user.display_name = "Nero"
+
+    loud_pcm = b"\x00\x10" * 1920  # 3840 bytes con energía > FRAME_RMS_SPEECH_GATE
+    sink.write(user, SimpleNamespace(pcm=loud_pcm))
+
+    assert 777 in sink.buffers
+    assert len(sink.buffers[777]) == len(loud_pcm)
+    assert sink.user_members[777] is user
+
+
+@pytest.mark.asyncio
+async def test_join_upgrades_plain_voice_client_to_voice_recv_and_listens():
+    from cogs.voice import VoiceCog
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    cog = VoiceCog(bot)
+    mgr = cog.get_manager(999)
+    mgr.voice_engine = "classic"
+
+    plain_vc = MagicMock(spec=discord.VoiceClient)
+    plain_vc.channel = MagicMock()
+    plain_vc.channel.id = 555
+    plain_vc.channel.name = "General"
+    plain_vc.is_connected.return_value = True
+    plain_vc.disconnect = AsyncMock()
+
+    recv_vc = MagicMock()
+    recv_vc.channel = plain_vc.channel
+    recv_vc.is_connected.return_value = True
+    recv_vc.is_listening.return_value = False
+    recv_vc.listen = MagicMock()
+
+    target_channel = MagicMock(spec=discord.VoiceChannel)
+    target_channel.id = 555
+    target_channel.name = "General"
+    target_channel.connect = AsyncMock(return_value=recv_vc)
+
+    ctx = MagicMock()
+    ctx.guild = MagicMock()
+    ctx.guild.id = 999
+    ctx.guild.voice_client = plain_vc
+    ctx.voice_client = plain_vc
+    ctx.channel = MagicMock()
+    ctx.reply = AsyncMock()
+
+    with patch("cogs.voice.voice_recv") as mock_vr:
+        mock_vr.VoiceRecvClient = type("FakeVoiceRecvClient", (), {})
+        mock_vr.AudioSink = object
+        await cog._connect_to_voice(ctx, target_channel, mgr)
+
+    plain_vc.disconnect.assert_awaited_once_with(force=True)
+    target_channel.connect.assert_awaited_once()
+    recv_vc.listen.assert_called_once()
+    assert mgr.sink is not None
+    mgr.sink.stop()
+    if mgr.current_task:
+        mgr.current_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_tools_connect_or_move_voice_uses_voice_recv_and_starts_listening():
+    import tools
+    from cogs.voice import VoiceCog
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    cog = VoiceCog(bot)
+    mgr = cog.get_manager(888)
+    mgr.voice_engine = "classic"
+    bot.get_cog.return_value = cog
+
+    recv_vc = MagicMock()
+    recv_vc.is_connected.return_value = True
+    recv_vc.is_listening.return_value = False
+    recv_vc.listen = MagicMock()
+
+    target_channel = MagicMock(spec=discord.VoiceChannel)
+    target_channel.id = 123
+    target_channel.name = "Sala"
+    target_channel.connect = AsyncMock(return_value=recv_vc)
+
+    guild = MagicMock()
+    guild.id = 888
+    guild.voice_client = None
+
+    with patch.object(tools, "_DISCORD_BOT_INSTANCE", bot), patch("cogs.voice.voice_recv") as mock_vr:
+        mock_vr.VoiceRecvClient = type("FakeVoiceRecvClient", (), {})
+        mock_vr.AudioSink = object
+        result = await tools._connect_or_move_voice(guild, target_channel)
+
+    assert "Escucha" in result or "Conectado" in result or "conectó" in result
+    assert target_channel.connect.call_args.kwargs.get("cls") is not None
+    recv_vc.listen.assert_called_once()
+    assert mgr.sink is not None
+    mgr.sink.stop()
+    if mgr.current_task:
+        mgr.current_task.cancel()
+
+
+def test_build_dynamic_context_block_injects_live_voice_call_state():
+    import orion_bot
+
+    voice_ch = MagicMock(spec=discord.VoiceChannel)
+    voice_ch.id = 1016583014056218734
+    voice_ch.name = "La Pecerita"
+
+    human = MagicMock()
+    human.bot = False
+    human.display_name = "Nero"
+    bot_member = MagicMock()
+    bot_member.bot = True
+    bot_member.display_name = "OrionXn"
+    voice_ch.members = [human, bot_member]
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.channel = voice_ch
+    vc.is_listening = MagicMock(return_value=True)
+
+    guild = MagicMock()
+    guild.name = "Pecerita Server"
+    guild.id = 922461634121846815
+    guild.voice_client = vc
+
+    text_ch = MagicMock(spec=discord.TextChannel)
+    text_ch.name = "general"
+    text_ch.guild = guild
+
+    fake_mgr = SimpleNamespace(is_listening=True, voice_engine="classic")
+    fake_voice_cog = MagicMock()
+    fake_voice_cog.managers = {guild.id: fake_mgr}
+
+    with patch.object(orion_bot.bot, "get_cog", return_value=fake_voice_cog):
+        ctx = orion_bot.build_dynamic_context_block(
+            permission_level=0,
+            user_name="Nero",
+            user_id=256492108041551873,
+            channel=text_ch,
+        )
+
+    assert "CONECTADO" in ctx
+    assert "La Pecerita" in ctx
+    assert "Nero" in ctx
+    assert "classic" in ctx
+
+    # También cuando está desconectado debe indicarlo explícitamente
+    guild.voice_client = None
+    with patch.object(orion_bot.bot, "get_cog", return_value=fake_voice_cog):
+        ctx_off = orion_bot.build_dynamic_context_block(
+            permission_level=0,
+            user_name="Nero",
+            user_id=256492108041551873,
+            channel=text_ch,
+        )
+    assert "Desconectado" in ctx_off
+
+
+@pytest.mark.asyncio
+async def test_worker_loop_releases_stale_live_audio_source_before_tts(tmp_path):
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    mgr = GuildVoiceManager(guild_id=321, bot=bot)
+    mgr.voice_engine = "live"
+
+    fake_live = MagicMock()
+    fake_live.audio_source = MagicMock()
+    mgr.live_session = fake_live
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_playing.return_value = True
+    vc.source = fake_live.audio_source
+
+    def fake_play(src, after=None):
+        if after:
+            after(None)
+
+    vc.play.side_effect = fake_play
+    guild = MagicMock()
+    guild.voice_client = vc
+    bot.get_guild.return_value = guild
+
+    wav_file = tmp_path / "tts.wav"
+    wav_file.write_bytes(b"RIFF")
+
+    with patch("cogs.voice.discord.FFmpegPCMAudio", return_value=MagicMock()):
+        await mgr.start_worker()
+        await mgr.queue.put((str(wav_file), False))
+        await asyncio.wait_for(mgr.queue.join(), timeout=2.0)
+
+    vc.stop.assert_called()
+    vc.play.assert_called_once()
+    assert mgr.voice_engine == "classic"
+    assert mgr.live_session is None
+    if mgr.current_task:
+        mgr.current_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_voice_cog_cleans_up_sink_and_live_on_external_disconnect():
+    from cogs.voice import VoiceCog
+
+    bot = MagicMock()
+    bot.user = MagicMock()
+    bot.user.id = 466739420553281565
+    cog = VoiceCog(bot)
+
+    mgr = cog.get_manager(922461634121846815)
+    mgr.live_session = MagicMock()
+    mgr.sink = MagicMock()
+
+    member = MagicMock(spec=discord.Member)
+    member.id = 466739420553281565
+    member.guild = MagicMock()
+    member.guild.id = 922461634121846815
+    member.guild.voice_client = None
+
+    before = SimpleNamespace(channel=MagicMock())
+    after = SimpleNamespace(channel=None)
+
+    await cog._cleanup_on_bot_disconnect(member, before, after)
+
+    assert mgr.live_session is None
+    mgr.sink.stop.assert_called_once()
+
+
+def test_record_voice_turn_metrics_math_and_defaults():
+    from cogs.voice import record_voice_turn_metrics
+
+    metrics = record_voice_turn_metrics(
+        t_start=10.0,
+        t_stt_done=10.24,
+        t_batch_done=10.24,
+        t_llm_first_sentence=10.72,
+        t_tts_first_chunk=10.85,
+        t_playback_start=10.90,
+        smart_turn_ms=28,
+    )
+    assert metrics["stt_ms"] == 240
+    assert metrics["batch_ms"] == 0
+    assert metrics["smart_turn_ms"] == 28
+    assert metrics["llm_ttfb_ms"] == 480
+    assert metrics["tts_init_ms"] == 130
+    assert metrics["total_to_audio_ms"] == 900
+    assert "[Voice Latency]" in metrics["summary"]
+    assert "total_to_audio=900ms" in metrics["summary"]
+
+    zeroed = record_voice_turn_metrics(
+        t_start=10.0,
+        t_stt_done=9.5,
+        t_batch_done=None,
+        t_llm_first_sentence=None,
+        t_tts_first_chunk=10.1,
+        t_playback_start=None,
+        smart_turn_ms=-7,
+    )
+    assert zeroed["stt_ms"] == 0
+    assert zeroed["batch_ms"] == 0
+    assert zeroed["smart_turn_ms"] == 0
+    assert zeroed["llm_ttfb_ms"] == 0
+    assert zeroed["tts_init_ms"] == 0
+    assert zeroed["total_to_audio_ms"] == 0
+
+
+@pytest.mark.asyncio
+async def test_voice_turn_span_streaming_parentage_and_worker_closure():
+    import telemetry
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    mgr = GuildVoiceManager(guild_id=777, bot=bot)
+    mgr.voice_engine = "classic"
+    mgr.active_text_channel = MagicMock()
+    mgr.active_text_channel.send = AsyncMock()
+
+    member = MagicMock(spec=discord.Member)
+    member.id = 256492108041551873
+    member.display_name = "Nero"
+    member.display_avatar.url = "https://example.com/a.png"
+    member.voice = MagicMock()
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_playing.return_value = False
+    vc.play.side_effect = lambda src, after=None: after(None) if after else None
+    vc.channel = MagicMock(members=[member])
+    guild = MagicMock(id=777, voice_client=vc)
+    bot.get_guild.return_value = guild
+
+    created_spans = []
+    emitted_spans = []
+    orig_start_span = telemetry.start_span
+
+    def spy_start_span(*args, **kwargs):
+        sp = orig_start_span(*args, **kwargs)
+        sp._test_end_calls = 0
+        orig_end = sp.end
+
+        def counted_end(*e_args, **e_kwargs):
+            sp._test_end_calls += 1
+            return orig_end(*e_args, **e_kwargs)
+
+        sp.end = counted_end
+        created_spans.append(sp)
+        return sp
+
+    child_links = {}
+
+    async def fake_run_agent_loop(**kwargs):
+        on_sentence = kwargs.get("on_sentence")
+        child = telemetry.start_span("turn", "agent_loop")
+        child_links["trace_id"] = child.trace_id
+        child_links["parent_id"] = child.parent_id
+        child.end()
+        if on_sentence:
+            await on_sentence("Hola mundo.")
+        return "Hola mundo."
+
+    class FakeSpec:
+        def build_source(self):
+            return MagicMock(cleanup=MagicMock())
+
+        def close(self):
+            pass
+
+    mgr._last_smart_turn_ms[member.id] = 35
+    fake_pcm = b"\x01\x02" * 24000
+    secret_prompt = "SECRETO_DLP_RAW_PROMPT dime la hora"
+
+    try:
+        with (
+            patch("telemetry.start_span", side_effect=spy_start_span),
+            patch("telemetry._emit", side_effect=emitted_spans.append),
+            patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF_WAV", 600)),
+            patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value=secret_prompt)),
+            patch("orion_bot.run_agent_loop", side_effect=fake_run_agent_loop),
+            patch("cogs.voice.synthesize_tts_stream_source", new=AsyncMock(return_value=FakeSpec())),
+            patch.object(mgr, "start_worker", new=AsyncMock()),
+        ):
+            await mgr.handle_user_speech(member, fake_pcm)
+
+        voice_spans = [s for s in created_spans if s.kind == "voice" and s.name == "voice_turn"]
+        assert len(voice_spans) == 1
+        voice_span = voice_spans[0]
+        assert voice_span._ended is False
+        assert voice_span not in emitted_spans
+        assert telemetry.current_span() is None
+        assert child_links["trace_id"] == voice_span.trace_id
+        assert child_links["parent_id"] == voice_span.span_id
+
+        with patch("telemetry._emit", side_effect=emitted_spans.append):
+            await mgr.start_worker()
+            await asyncio.wait_for(mgr.queue.join(), timeout=2.0)
+
+        vc.play.assert_called_once()
+        assert voice_span._ended is True
+        assert voice_span._test_end_calls == 1
+        assert voice_span in emitted_spans
+        assert voice_span.status == "ok"
+        assert voice_span.attrs["smart_turn_ms"] == 35
+        assert voice_span.attrs["vad_backend"] == mgr.vad_detector.vad.backend_name
+        assert voice_span.attrs["turn_backend"] == mgr.smart_turn.backend_name
+        assert voice_span.attrs.get("provider")
+        for key in ("stt_ms", "batch_ms", "llm_ttfb_ms", "tts_init_ms", "total_to_audio_ms"):
+            assert isinstance(voice_span.attrs[key], int) and voice_span.attrs[key] >= 0
+        assert "SECRETO_DLP_RAW_PROMPT" not in repr(voice_span.to_record())
+    finally:
+        if mgr.current_task and not mgr.current_task.done():
+            mgr.current_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_voice_turn_span_closes_once_on_dedup_leave_empty_worker_abort_and_barge_in():
+    import telemetry
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    mgr = GuildVoiceManager(guild_id=888, bot=bot)
+    mgr.voice_engine = "classic"
+    mgr.active_text_channel = MagicMock()
+    mgr.active_text_channel.send = AsyncMock()
+
+    member_a = MagicMock(spec=discord.Member)
+    member_a.id = 1001
+    member_a.display_name = "Nero"
+    member_a.display_avatar.url = "https://example.com/1.png"
+    member_a.voice = MagicMock()
+
+    member_b = MagicMock(spec=discord.Member)
+    member_b.id = 1002
+    member_b.display_name = "Killu"
+    member_b.display_avatar.url = "https://example.com/2.png"
+    member_b.voice = MagicMock()
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_playing.return_value = False
+    vc.disconnect = AsyncMock()
+    vc.channel = MagicMock(members=[member_a, member_b])
+    guild = MagicMock(id=888, voice_client=vc)
+    bot.get_guild.return_value = guild
+
+    created_spans = []
+    orig_start_span = telemetry.start_span
+
+    def spy_start_span(*args, **kwargs):
+        sp = orig_start_span(*args, **kwargs)
+        sp._test_end_calls = 0
+        orig_end = sp.end
+
+        def counted_end(*e_args, **e_kwargs):
+            sp._test_end_calls += 1
+            return orig_end(*e_args, **e_kwargs)
+
+        sp.end = counted_end
+        created_spans.append(sp)
+        return sp
+
+    fake_pcm = b"\x01\x02" * 24000
+
+    class FakeSpec:
+        def __init__(self):
+            self.closed = False
+
+        def build_source(self):
+            return MagicMock(cleanup=MagicMock())
+
+        def close(self):
+            self.closed = True
+
+    try:
+        with (
+            patch("telemetry.start_span", side_effect=spy_start_span),
+            patch("telemetry._emit"),
+        ):
+            # 1. Filtro temprano (RMS bajo)
+            with patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 50)):
+                await mgr.handle_user_speech(member_a, fake_pcm)
+            s1 = [s for s in created_spans if s.kind == "voice"]
+            assert len(s1) == 1 and s1[0]._ended and s1[0]._test_end_calls == 1 and s1[0].status == "filtered"
+
+            # 2. Peer deduplication + sintesis vacia (spec=None)
+            async def slow_stt(*_a, **_kw):
+                await asyncio.sleep(0.01)
+                return "hola amigos"
+
+            async def slow_empty_agent(**kwargs):
+                on_sentence = kwargs.get("on_sentence")
+                await asyncio.sleep(0.02)
+                if on_sentence:
+                    await on_sentence("Hola amigos.")
+                return "Hola amigos."
+
+            with (
+                patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+                patch("cogs.voice.transcribe_speech_audio", side_effect=slow_stt),
+                patch("orion_bot.run_agent_loop", side_effect=slow_empty_agent),
+                patch("cogs.voice.synthesize_tts_stream_source", new=AsyncMock(return_value=None)),
+            ):
+                t_a = asyncio.create_task(mgr.handle_user_speech(member_a, fake_pcm))
+                t_b = asyncio.create_task(mgr.handle_user_speech(member_b, fake_pcm))
+                await asyncio.gather(t_a, t_b)
+
+            round2 = [s for s in created_spans[1:] if s.kind == "voice"]
+            assert len(round2) == 2
+            assert all(s._ended and s._test_end_calls == 1 for s in round2)
+            assert sorted(s.status for s in round2) == ["empty", "filtered"]
+
+            # 3. Trigger de salida temprano (LEAVE_TRIGGER_PHRASES)
+            idx3 = len(created_spans)
+            with (
+                patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+                patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="chao orion vete")),
+                patch("orion_bot.run_agent_loop", side_effect=AssertionError("No debe llamar LLM")),
+            ):
+                await mgr.handle_user_speech(member_a, fake_pcm)
+            s3 = [s for s in created_spans[idx3:] if s.kind == "voice"]
+            assert len(s3) == 1 and s3[0]._ended and s3[0]._test_end_calls == 1 and s3[0].status == "aborted"
+            vc.disconnect.assert_awaited_once_with(force=True)
+
+            # 4. Worker abort: disconnected + stale QueueAudioItem.on_abort
+            idx4 = len(created_spans)
+            vc.is_connected.return_value = False
+            with (
+                patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+                patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="dime algo")),
+                patch("orion_bot.run_agent_loop", new=AsyncMock(return_value="Corto.")),
+                patch("cogs.voice.synthesize_tts_stream_source", new=AsyncMock(return_value=FakeSpec())),
+            ):
+                await mgr.handle_user_speech(member_a, fake_pcm)
+                await asyncio.wait_for(mgr.queue.join(), timeout=2.0)
+            s4 = [s for s in created_spans[idx4:] if s.kind == "voice"]
+            assert len(s4) == 1 and s4[0]._ended and s4[0]._test_end_calls == 1 and s4[0].status == "aborted"
+
+            idx5 = len(created_spans)
+            vc.is_connected.return_value = True
+            with (
+                patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+                patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="otra cosa")),
+                patch("orion_bot.run_agent_loop", new=AsyncMock(return_value="Otro corto.")),
+                patch("cogs.voice.synthesize_tts_stream_source", new=AsyncMock(return_value=FakeSpec())),
+                patch.object(mgr, "start_worker", new=AsyncMock()),
+            ):
+                await mgr.handle_user_speech(member_a, fake_pcm)
+            mgr._active_turn_id += 1
+            await mgr.start_worker()
+            await asyncio.wait_for(mgr.queue.join(), timeout=2.0)
+            s5 = [s for s in created_spans[idx5:] if s.kind == "voice"]
+            assert len(s5) == 1 and s5[0]._ended and s5[0]._test_end_calls == 1 and s5[0].status == "aborted"
+
+            # 5. Barge-in antes del primer playback durante sintesis en vuelo
+            idx6 = len(created_spans)
+            synth_started = asyncio.Event()
+
+            async def slow_synth(*a, **kw):
+                synth_started.set()
+                await asyncio.sleep(5.0)
+                return FakeSpec()
+
+            async def streaming_agent(**kwargs):
+                await kwargs["on_sentence"]("Primera frase.")
+                await asyncio.sleep(5.0)
+                return "Primera frase."
+
+            with (
+                patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+                patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="cuentame un cuento")),
+                patch("orion_bot.run_agent_loop", side_effect=streaming_agent),
+                patch("cogs.voice.synthesize_tts_stream_source", side_effect=slow_synth),
+            ):
+                turn_task = asyncio.create_task(mgr.handle_user_speech(member_a, fake_pcm))
+                await asyncio.wait_for(synth_started.wait(), timeout=2.0)
+                mgr.interrupt_playback_for_barge_in(uid=member_b.id, pre_roll_pcm=b"\x01\x02" * 20)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(turn_task, timeout=2.0)
+
+            s6 = [s for s in created_spans[idx6:] if s.kind == "voice"]
+            assert len(s6) == 1 and s6[0]._ended and s6[0]._test_end_calls == 1 and s6[0].status == "aborted"
+
+        assert all(s._ended for s in created_spans), "Cero spans abiertos filtrados"
+    finally:
+        if mgr.current_task and not mgr.current_task.done():
+            mgr.current_task.cancel()

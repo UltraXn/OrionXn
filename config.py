@@ -222,7 +222,7 @@ GEMINI_LIVE_API_KEY = os.getenv("GEMINI_LIVE_API_KEY", "")
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Fenrir")
 VALID_LIVE_VOICES = frozenset({"Fenrir", "Puck", "Charon", "Aoede", "Kore"})
-VOICE_ENGINE_DEFAULT = os.getenv("VOICE_ENGINE_DEFAULT", "live")
+VOICE_ENGINE_DEFAULT = os.getenv("VOICE_ENGINE_DEFAULT", "classic")
 
 CLAUDE_API_KEY = os.getenv("CLAUDE_API_KEY", getattr(settings, "CLAUDE_API_KEY", ""))
 CLAUDE_BASE_URL = os.getenv(
@@ -243,7 +243,7 @@ def reload_voice_config() -> dict[str, str]:
         if env_path.exists():
             load_dotenv(env_path, override=True)
     GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Fenrir")
-    VOICE_ENGINE_DEFAULT = os.getenv("VOICE_ENGINE_DEFAULT", "live")
+    VOICE_ENGINE_DEFAULT = os.getenv("VOICE_ENGINE_DEFAULT", "classic")
     return {"voice": GEMINI_LIVE_VOICE, "engine": VOICE_ENGINE_DEFAULT}
 
 
@@ -280,6 +280,7 @@ OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+VOICE_FAST_MODEL = os.getenv("VOICE_FAST_MODEL", "llama-3.3-70b-versatile")
 
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "8192"))
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.3"))

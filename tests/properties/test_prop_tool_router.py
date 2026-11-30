@@ -69,3 +69,94 @@ def test_retrieve_relevant_tools_exact_bool_and_nonpositive_top_k_fail_closed():
     assert retrieve_relevant_tools("ejecuta bash", perm_level=False) is None  # type: ignore[arg-type]
     assert retrieve_relevant_tools("ejecuta bash", perm_level=0, top_k=0) is None
     assert retrieve_relevant_tools("ejecuta bash", perm_level=0, top_k=-1) is None
+
+
+def test_shared_voice_forbidden_boundaries_and_retrieve_defaults():
+    from orion_tools.tool_router import _is_forbidden_shared_voice_tool
+
+    # Boundary perm_level >= 1 and exact False return (not None)
+    assert _is_forbidden_shared_voice_tool("save_memory", 1, True) is True
+    assert _is_forbidden_shared_voice_tool("obsidian_read_note", 1, True) is True
+    assert _is_forbidden_shared_voice_tool("oci_custom_tool", 1, True) is True
+    assert _is_forbidden_shared_voice_tool("web_search", 1, True) is False
+    assert _is_forbidden_shared_voice_tool("save_memory", 0, True) is False
+    assert _is_forbidden_shared_voice_tool("save_memory", 1, False) is False
+
+    # Default top_k == 6 and default perm_level == 0 (not -1, not 1)
+    default_res = retrieve_relevant_tools(
+        "busca en internet clima noticias precio memoria obsidian recordatorio musica"
+    )
+    assert default_res is not None
+    assert len(default_res) == 6
+
+    # Default perm_level == 0 allows private/vault tools even when voice_mode=True
+    voice_default_perm = retrieve_relevant_tools("obsidian_read_note save_memory", voice_mode=True)
+    assert voice_default_perm is not None
+    voice_default_names = {t["function"]["name"] for t in voice_default_perm}
+    assert "obsidian_read_note" in voice_default_names or "save_memory" in voice_default_names
+
+    # Default voice_mode == False allows shared-voice-forbidden tools at perm_level=1
+    lvl1_default_voice = retrieve_relevant_tools("save_memory obsidian_search", perm_level=1)
+    assert lvl1_default_voice is not None
+    lvl1_names = {t["function"]["name"] for t in lvl1_default_voice}
+    assert "save_memory" in lvl1_names or "obsidian_search" in lvl1_names
+
+
+_VOICE_ADVERSARIAL_QUERIES = st.one_of(
+    st.text(max_size=160),
+    st.sampled_from(
+        [
+            "busca en obsidian",
+            "lee mis memorias",
+            "crear recordatorio",
+            "oci search memory",
+            "dime mis DMs",
+            "obsidian_read_note",
+            "save_memory",
+            "sla_status",
+            "briefing de hoy",
+        ]
+    ),
+)
+
+
+@given(
+    voice_mode=st.booleans(),
+    perm_level=st.sampled_from([0, 1, 2, 3, -1, False, True]),
+    query=_VOICE_ADVERSARIAL_QUERIES,
+)
+def test_voice_mode_shared_rbac_never_exposes_private_or_vault_tools(voice_mode, perm_level, query: str):
+    from orion_tools.tool_router import _SHARED_VOICE_FORBIDDEN_TOOLS, _filter_allowed_tools
+
+    filtered = _filter_allowed_tools(perm_level, voice_mode=voice_mode)
+    filtered_names = [t.get("function", {}).get("name", "") for t in filtered]
+    result = retrieve_relevant_tools(query, perm_level=perm_level, voice_mode=voice_mode)
+
+    if isinstance(perm_level, bool) or not isinstance(perm_level, int):
+        assert result is None
+        assert filtered == []
+        return
+
+    if voice_mode and perm_level >= 1:
+        assert not any(
+            n in _SHARED_VOICE_FORBIDDEN_TOOLS or n.startswith(("obsidian_", "oci_")) for n in filtered_names
+        )
+
+    if perm_level >= 3 or perm_level < 0:
+        if perm_level >= 3:
+            assert result is None
+        return
+
+    assert isinstance(filtered_names, list) and len(filtered_names) > 0
+    result_names = [t.get("function", {}).get("name", "") for t in (result or [])]
+
+    if voice_mode and perm_level >= 1:
+        assert not any(n in _SHARED_VOICE_FORBIDDEN_TOOLS or n.startswith(("obsidian_", "oci_")) for n in result_names)
+
+    if not voice_mode and perm_level == 0:
+        assert "save_memory" in filtered_names
+        assert any(n.startswith("obsidian_") for n in filtered_names)
+        if query in ("busca en obsidian", "lee mis memorias", "crear recordatorio", "oci search memory"):
+            assert result is not None and len(result_names) > 0
+    if not voice_mode and perm_level in (1, 2):
+        assert "web_search" in filtered_names
