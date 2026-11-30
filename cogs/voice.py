@@ -903,6 +903,22 @@ LEAVE_TRIGGER_PHRASES = (
     "al tiro puedes irte",
 )
 
+LEAVE_TRIGGER_RE = re.compile(
+    r"(?:/leave|!leave|"
+    r"\b(?:puedes?\s+irte|descon[eé]ct[aá](?:te)?|descor+ect[aá](?:te)?|"
+    r"sal(?:te)?\s+(?:del\s+canal|de\s+(?:la\s+llamada|aqu[ií]|voz))|"
+    r"v[eé]te\s+(?:del\s+canal|de\s+la\s+llamada)|"
+    r"(?:chao|adi[oó]s|bye)\s+(?:ori[oó]n|hermes)|"
+    r"desconexi[oó]n|ret[ií]rate|ap[aá]gate)\b)",
+    re.IGNORECASE,
+)
+
+
+def _matches_leave_trigger(text: str) -> bool:
+    low = (text or "").lower()
+    return bool(LEAVE_TRIGGER_RE.search(low) or any(trig in low for trig in LEAVE_TRIGGER_PHRASES))
+
+
 SILENCE_OR_PAUSE_RE = re.compile(
     r"\b(?:c[aá]llate|sil[eé]nci[ae](?:te)?|guarda\s+silencio|haz\s+silencio|en\s+silencio|"
     r"esp[eé]ra(?:me|te)?|aguanta|aguarda|un\s+(?:momento|segundo|segundito|toque)|"
@@ -976,6 +992,7 @@ class GuildVoiceManager:
         self._room_followup_candidates: set[int] = set()
         self.active_text_channel: Optional[discord.abc.Messageable] = None
         self.recent_image_messages: List[Tuple[float, discord.Message]] = []
+        self.recent_call_chat: List[Tuple[float, str, str]] = []  # [(timestamp, author_label, text)]
 
     @property
     def is_actively_speaking(self) -> bool:
@@ -1061,6 +1078,35 @@ class GuildVoiceManager:
         now = time.time()
         self.recent_image_messages.append((now, message))
         self.recent_image_messages = [(t, m) for t, m in self.recent_image_messages if now - t < 900][-15:]
+
+    def record_call_chat_message(self, message: discord.Message) -> None:
+        """Registra mensajes de texto recientes escritos en el chat de la llamada (0ms latencia)."""
+        clean_txt = (getattr(message, "clean_content", None) or getattr(message, "content", "") or "").strip()
+        if not clean_txt:
+            return
+        author = getattr(message, "author", None)
+        author_id = getattr(author, "id", 0)
+        display_name = getattr(author, "display_name", "Usuario")
+        author_label = display_name
+        with contextlib.suppress(Exception):
+            from orion_bot import load_known_user_identities
+
+            ident = (load_known_user_identities() or {}).get(author_id)
+            if isinstance(ident, dict):
+                call_name = ident.get("primary_call_name") or ident.get("canonical_name")
+                if call_name and call_name.lower() != display_name.lower():
+                    author_label = f"{call_name} ({display_name})"
+        now = time.time()
+        self.recent_call_chat.append((now, author_label, clean_txt[:240]))
+        self.recent_call_chat = [(t, a, c) for t, a, c in self.recent_call_chat if now - t < 600][-10:]
+
+    def _build_recent_call_chat_context(self) -> str:
+        now = time.time()
+        fresh = [(a, c) for t, a, c in self.recent_call_chat if now - t < 600][-6:]
+        if not fresh:
+            return ""
+        lines = [f"- {a}: {c}" for a, c in fresh]
+        return "[💬 CHAT DE TEXTO DE LA LLAMADA (mensajes recientes)]:\n" + "\n".join(lines)
 
     @staticmethod
     async def _collect_images_from_channels(
@@ -1363,7 +1409,7 @@ class GuildVoiceManager:
             if speaker == "User":
                 user_turn_parts.append(text)
                 user_full = " ".join(user_turn_parts).lower()
-                if not leave_state["triggered"] and any(trig in user_full for trig in LEAVE_TRIGGER_PHRASES):
+                if not leave_state["triggered"] and _matches_leave_trigger(user_full):
                     leave_state["triggered"] = True
                     logger.info(f"🚪 [Voice Intent Watcher] Trigger de salida detectado: '{user_full}'")
                     _track_voice_task(asyncio.create_task(self._handle_live_leave(reason="Trigger de salida por voz")))
@@ -2287,7 +2333,7 @@ class GuildVoiceManager:
             effective_target_prompt = turn_info["effective_target_prompt"]
             raw_lower = turn_info.get("raw_transcript", effective_target_prompt).lower()
 
-            if any(trig in raw_lower for trig in LEAVE_TRIGGER_PHRASES):
+            if _matches_leave_trigger(raw_lower):
                 logger.info(f"🚪 [Classic Voice Intent Watcher] Trigger de salida detectado: '{raw_lower[:80]}'")
                 await self._teardown_voice_session(disconnect=True, stop_sink=True, cancel_worker=True)
                 return "aborted"
@@ -2369,9 +2415,11 @@ class GuildVoiceManager:
 
                     is_room_candidate = speaker_id in self._room_followup_candidates
                     self._room_followup_candidates.discard(speaker_id)
-                    agent_context = (
-                        f"{visual_context}\n{_ROOM_FOLLOWUP_DIRECTIVE}".strip() if is_room_candidate else visual_context
-                    )
+                    call_chat_ctx = self._build_recent_call_chat_context()
+                    ctx_parts = [p for p in (visual_context, call_chat_ctx) if p]
+                    if is_room_candidate:
+                        ctx_parts.append(_ROOM_FOLLOWUP_DIRECTIVE)
+                    agent_context = "\n".join(ctx_parts)
                     response = await run_agent_loop(
                         channel=channel_for_agent,
                         user_message=effective_target_prompt,
@@ -2535,13 +2583,16 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
 
     @commands.Cog.listener("on_message")
     async def track_voice_images_on_message(self, message: discord.Message) -> None:
-        """Captura imágenes subidas en cualquier canal del servidor mientras Orion está conectado a voz."""
-        if not message.guild or message.author.bot or not message.attachments:
+        """Captura imágenes y mensajes de texto del chat de la llamada mientras Orion está conectado a voz."""
+        if not message.guild or message.author.bot:
             return
-        if not message.guild.voice_client:
+        vc = message.guild.voice_client
+        if not vc:
             return
         mgr = self.managers.get(message.guild.id)
-        if mgr:
+        if not mgr:
+            return
+        if message.attachments:
             has_imgs = any(
                 (att.content_type and att.content_type.startswith("image/"))
                 or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
@@ -2549,6 +2600,12 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
             )
             if has_imgs:
                 mgr.record_recent_image_message(message)
+
+        vc_channel_id = getattr(getattr(vc, "channel", None), "id", None)
+        active_text_id = getattr(mgr.active_text_channel, "id", None)
+        msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
+        if msg_channel_id is not None and msg_channel_id in {vc_channel_id, active_text_id}:
+            mgr.record_call_chat_message(message)
 
     @commands.Cog.listener("on_voice_state_update")
     async def _cleanup_on_bot_disconnect(

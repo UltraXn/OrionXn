@@ -1634,7 +1634,7 @@ def _build_compact_voice_dynamic_context(
         f"\n[AISLAMIENTO MULTI-USUARIO]: Hablante actual verificado: {canonical_display} "
         f"(ID `{user_id}`, RBAC real Nivel {real_perm}, nick '{user_name}'). Valida siempre `author_id` entre turnos."
     )
-    recent = f"\n[CONTEXTO RECIENTE]:\n{recent_channel_context[:450]}" if recent_channel_context else ""
+    recent = f"\n[CONTEXTO RECIENTE]:\n{recent_channel_context[:900]}" if recent_channel_context else ""
     active_prov_info = getattr(engine, "active_provider_info", {}) or {}
     active_prov = current_provider or active_prov_info.get(
         "provider", engine.primary_provider or config.PRIMARY_PROVIDER

@@ -1039,3 +1039,56 @@ async def test_crowd_conversation_user_timer_room_followup_silence_and_selective
         patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="sigues ahí")),
     ):
         assert await mgr._validate_user_speech(member_a, pcm) is None
+
+
+@pytest.mark.asyncio
+async def test_leave_trigger_phonetic_variants_and_call_text_chat_awareness():
+    import orion_bot
+    from cogs.voice import VoiceCog, _matches_leave_trigger
+
+    for phrase in (
+        "No, déjala, puede irte.",
+        "Descorrectate.",
+        "Orión desconéctate",
+        "puedes irte ya",
+        "sal de la llamada",
+        "retírate por favor",
+    ):
+        assert _matches_leave_trigger(phrase) is True, phrase
+    assert _matches_leave_trigger("hola qué tal") is False
+
+    # Consciencia del chat de la llamada (MESA 1) con resolución de entidad registrada
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    cog = VoiceCog(bot)
+    mgr = cog.get_manager(966)
+
+    vc_ch = MagicMock()
+    vc_ch.id = 555111
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.channel = vc_ch
+
+    guild = MagicMock()
+    guild.id = 966
+    guild.voice_client = vc
+    bot.get_guild.return_value = guild
+
+    msg = MagicMock(spec=discord.Message)
+    msg.guild = guild
+    msg.channel = vc_ch
+    msg.attachments = []
+    msg.author = MagicMock()
+    msg.author.bot = False
+    msg.author.id = 888001
+    msg.author.display_name = "Pan de Galletas"
+    msg.clean_content = "pero si eso, ya voy alguito mejor"
+
+    fake_ids = {888001: {"canonical_name": "Danni", "primary_call_name": "Danni", "aliases": ["Dani"]}}
+    with patch.object(orion_bot, "load_known_user_identities", return_value=fake_ids):
+        await cog.track_voice_images_on_message(msg)
+
+    ctx_block = mgr._build_recent_call_chat_context()
+    assert "CHAT DE TEXTO DE LA LLAMADA" in ctx_block
+    assert "Danni (Pan de Galletas)" in ctx_block
+    assert "ya voy alguito mejor" in ctx_block
