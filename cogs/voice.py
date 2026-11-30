@@ -784,6 +784,23 @@ def compute_batch_wait_seconds(
     return 0.0
 
 
+def _stop_vc_playback_only(vc: Any) -> None:
+    """Detiene solo la reproducción de audio sin cortar voice_recv.
+
+    VoiceRecvClient.stop() llama a stop_playing() y stop_listening(), matando el
+    AudioReader y el UserSpeechAudioSink.
+    """
+    if vc is None:
+        return
+    stop_playing = getattr(vc, "stop_playing", None)
+    if callable(stop_playing):
+        stop_playing()
+        return
+    stop_fn = getattr(vc, "stop", None)
+    if callable(stop_fn):
+        stop_fn()
+
+
 def _strictest_permission_level(members, level_of, fallback: int) -> int:
     """Nivel del humano menos privilegiado presente: en una llamada todos oyen la respuesta de Orion."""
     levels = [level_of(m.id) for m in members if not m.bot]
@@ -1398,7 +1415,7 @@ class GuildVoiceManager:
 
         # La fuente Live emite silencio cuando no hay audio, así que ocupa el player de forma permanente
         if vc.is_playing():
-            vc.stop()
+            _stop_vc_playback_only(vc)
         vc.play(self.live_session.audio_source, after=after_live_playback)
 
     def stop_live_session(self):
@@ -1407,7 +1424,7 @@ class GuildVoiceManager:
             guild = self.bot.get_guild(self.guild_id)
             vc = guild.voice_client if guild else None
             if vc and getattr(vc, "source", None) is self.live_session.audio_source:
-                vc.stop()
+                _stop_vc_playback_only(vc)
             self.live_session.stop()
             self.live_session = None
 
@@ -1484,7 +1501,7 @@ class GuildVoiceManager:
                 self.stop_live_session()
                 self.voice_engine = "classic"
             else:
-                vc.stop()
+                _stop_vc_playback_only(vc)
 
     async def _worker_loop(self):
         while True:
@@ -1939,7 +1956,7 @@ class GuildVoiceManager:
         vc = guild.voice_client if guild else None
         if vc:
             with contextlib.suppress(Exception):
-                vc.stop()
+                _stop_vc_playback_only(vc)
 
         self.is_playing = False
         self.is_synthesizing = False
@@ -2746,7 +2763,7 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
         if ctx.voice_client and ctx.voice_client.is_connected():
             if selected == "live":
                 if ctx.voice_client.is_playing():
-                    ctx.voice_client.stop()
+                    _stop_vc_playback_only(ctx.voice_client)
                 await mgr.start_live_session(ctx.voice_client)
                 await ctx.reply(
                     "⚡ **Motor de Voz conmutado a Gemini 3.8 Live**\nConversación Full-Duplex nativa activa. ¡Habla e interrúmpeme con naturalidad!"
@@ -2754,7 +2771,7 @@ class VoiceCog(commands.Cog, name="Voz & TTS"):
             else:
                 mgr.stop_live_session()
                 if ctx.voice_client.is_playing():
-                    ctx.voice_client.stop()
+                    _stop_vc_playback_only(ctx.voice_client)
                 await mgr.start_worker()
                 await mgr.ensure_vad_ready()
                 await ctx.reply(

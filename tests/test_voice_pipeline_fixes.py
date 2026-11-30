@@ -95,7 +95,8 @@ async def test_manager_falls_back_to_classic_when_live_session_fails_fatally():
 
     assert mgr.voice_engine == "classic"
     assert mgr.live_session is None
-    vc.stop.assert_called_once()
+    vc.stop_playing.assert_called_once()
+    vc.stop.assert_not_called()
     assert mgr.current_task is not None
     mgr.active_text_channel.send.assert_awaited_once()
 
@@ -302,7 +303,8 @@ async def test_worker_loop_releases_stale_live_audio_source_before_tts(tmp_path)
         await mgr.queue.put((str(wav_file), False))
         await asyncio.wait_for(mgr.queue.join(), timeout=2.0)
 
-    vc.stop.assert_called()
+    vc.stop_playing.assert_called()
+    vc.stop.assert_not_called()
     vc.play.assert_called_once()
     assert mgr.voice_engine == "classic"
     assert mgr.live_session is None
@@ -746,3 +748,47 @@ async def test_wake_word_never_leaves_bare_punctuation_as_target_prompt(transcri
     assert clean_prompt == transcript
     assert target_prompt == expected_target
     assert target_prompt != "."
+
+
+@pytest.mark.asyncio
+async def test_barge_in_uses_stop_playing_without_killing_voice_recv_listener():
+    from cogs.voice import GuildVoiceManager, UserSpeechAudioSink
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    mgr = GuildVoiceManager(guild_id=779, bot=bot)
+    mgr.sink = UserSpeechAudioSink(mgr)
+
+    class FakeVoiceRecvClient:
+        def __init__(self):
+            self.stop_playing_calls = 0
+            self.stop_listening_calls = 0
+            self.stop_calls = 0
+
+        def stop_playing(self):
+            self.stop_playing_calls += 1
+
+        def stop_listening(self):
+            self.stop_listening_calls += 1
+            if mgr.sink:
+                mgr.sink.cleanup()
+
+        def stop(self):
+            self.stop_calls += 1
+            self.stop_playing()
+            self.stop_listening()
+
+    vc = FakeVoiceRecvClient()
+    guild = MagicMock()
+    guild.voice_client = vc
+    bot.get_guild.return_value = guild
+
+    pre_roll = b"\x01\x02" * 40
+    mgr.interrupt_playback_for_barge_in(uid=99, pre_roll_pcm=pre_roll)
+
+    assert vc.stop_playing_calls == 1
+    assert vc.stop_calls == 0
+    assert vc.stop_listening_calls == 0
+    assert mgr.sink.is_running is True
+    assert bytes(mgr.sink.buffers[99]) == pre_roll
+    mgr.sink.stop()

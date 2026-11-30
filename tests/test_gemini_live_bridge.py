@@ -297,7 +297,8 @@ def test_stop_live_session_releases_discord_player():
 
     mgr.stop_live_session()
 
-    vc.stop.assert_called_once()
+    vc.stop_playing.assert_called_once()
+    vc.stop.assert_not_called()
     assert mgr.live_session is None
 
 
