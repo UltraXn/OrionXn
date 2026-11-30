@@ -1847,7 +1847,7 @@ async def _get_playwright_browser(p):
         ],
     }
     chromium_path = getattr(config, "CHROMIUM_PATH", "")
-    if chromium_path and Path(chromium_path).exists():
+    if chromium_path and await asyncio.to_thread(os.path.exists, chromium_path):
         launch_kwargs["executable_path"] = chromium_path
 
     return await p.chromium.launch(**launch_kwargs)
@@ -2064,7 +2064,8 @@ async def tool_git_manager(action: str, repo_path: str = "", message: str = "", 
     if permission_level != 0:
         return "❌ ACCESO DENEGADO: Solo el Creador (Nivel 0) puede gestionar repositorios Git."
     try:
-        target = repo_path if (repo_path and Path(repo_path).exists()) else str(config.BASE_DIR)
+        repo_exists = bool(repo_path and await asyncio.to_thread(os.path.exists, repo_path))
+        target = repo_path if repo_exists else str(config.BASE_DIR)
 
         if action == "status":
             res = await asyncio.to_thread(_run_git_command, ["git", "status", "-s"], target)
@@ -2353,7 +2354,7 @@ async def tool_read_file(path: str, permission_level: int, max_lines: int = 100)
     if permission_level != 0:
         return "❌ ACCESO DENEGADO: Lectura de archivos restringida al Creador."
     try:
-        if not Path(path).exists():
+        if not await asyncio.to_thread(os.path.exists, path):
             return f"❌ El archivo '{path}' no existe."
         return await asyncio.to_thread(_sync_read_file, path, max_lines)
     except Exception as e:
@@ -3095,7 +3096,7 @@ async def tool_send_saved_media(target: str, media_name: str, comment: str = "",
                 (clean_name, f"%{clean_name}%"),
             )
             row = cur.fetchone()
-            if row and Path(row[0]).exists():
+            if row and await asyncio.to_thread(os.path.exists, row[0]):
                 file_path = row[0]
     except Exception as e:
         logger.exception("Error consultando saved_media: %s", e)
@@ -3107,7 +3108,7 @@ async def tool_send_saved_media(target: str, media_name: str, comment: str = "",
                 file_path = str(f)
                 break
 
-    if not file_path or not Path(file_path).exists():
+    if not file_path or not await asyncio.to_thread(os.path.exists, file_path):
         return f"❌ No se encontró ningún archivo multimedia guardado con el nombre '{media_name}'."
 
     return await tool_discord_send_file(target, file_path, comment=comment, permission_level=permission_level)
@@ -5066,8 +5067,23 @@ def _resolve_target_voice_channel(guild: Any, channel_id: Optional[int], user_id
     return None
 
 
-async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
-    """Conecta o mueve el cliente de voz al canal destino."""
+async def _connect_or_move_voice(
+    guild: Any, target_channel: Any, text_channel_id: Optional[int] = None
+) -> str:
+    """Conecta o mueve el cliente de voz al canal destino garantizando recepción de audio."""
+    voice_cog = _DISCORD_BOT_INSTANCE.get_cog("Voz & TTS") if _DISCORD_BOT_INSTANCE else None
+    active_text_ch = guild.get_channel(text_channel_id) if (text_channel_id and hasattr(guild, "get_channel")) else None
+
+    if voice_cog and hasattr(voice_cog, "ensure_connected_and_listening"):
+        _, mgr, status = await voice_cog.ensure_connected_and_listening(
+            guild, target_channel, active_text_channel=active_text_ch
+        )
+        if status == "moved":
+            return f"🔊 OrionXn se movió al canal de voz **{target_channel.name}** (Escucha activa, motor `{mgr.voice_engine}`)."
+        if status == "already":
+            return f"🔊 OrionXn ya está conectado a **{target_channel.name}** (Escucha activa, motor `{mgr.voice_engine}`)."
+        return f"🎙️ OrionXn se conectó a **{target_channel.name}** con escucha de micrófono activa (Motor: `{mgr.voice_engine}`)."
+
     if guild.voice_client:
         if guild.voice_client.channel.id != target_channel.id:
             await guild.voice_client.move_to(target_channel)
@@ -5075,7 +5091,6 @@ async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
         return f"🔊 OrionXn ya está conectado a **{target_channel.name}**."
 
     await target_channel.connect()
-    voice_cog = _DISCORD_BOT_INSTANCE.get_cog("Voz & TTS")
     if voice_cog:
         mgr = voice_cog.get_manager(guild.id)
         await mgr.start_worker()
@@ -5083,7 +5098,10 @@ async def _connect_or_move_voice(guild: Any, target_channel: Any) -> str:
 
 
 async def tool_join_voice(
-    channel_id: Optional[int] = None, user_id: Optional[int] = None, guild_id: Optional[int] = None
+    channel_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    guild_id: Optional[int] = None,
+    text_channel_id: Optional[int] = None,
 ) -> str:
     """Conecta a OrionXn al canal de voz indicado o al canal donde esté el usuario."""
     if not _DISCORD_BOT_INSTANCE:
@@ -5098,27 +5116,43 @@ async def tool_join_voice(
         return "❌ No se pudo determinar el canal de voz. Asegúrate de estar en una llamada o indicar el ID del canal."
 
     try:
-        return await _connect_or_move_voice(guild, target_channel)
+        return await _connect_or_move_voice(guild, target_channel, text_channel_id=text_channel_id)
     except Exception as e:
         logger.exception("Error en tool_join_voice: %s", e)
         return f"❌ Error al conectar a voz: {e}"
 
 
-async def _ensure_voice_connected(guild: Any, user_id: Optional[int], voice_cog: Any) -> None:
+async def _ensure_voice_connected(
+    guild: Any, user_id: Optional[int], voice_cog: Any, text_channel_id: Optional[int] = None
+) -> None:
     """Intenta conectar automáticamente al canal del usuario si el bot aún no está conectado."""
     if not guild.voice_client and user_id:
         member = guild.get_member(user_id)
         if member and member.voice and member.voice.channel:
             try:
-                await member.voice.channel.connect()
-                mgr = voice_cog.get_manager(guild.id)
-                await mgr.start_worker()
+                active_text_ch = (
+                    guild.get_channel(text_channel_id)
+                    if (text_channel_id and hasattr(guild, "get_channel"))
+                    else None
+                )
+                if voice_cog and hasattr(voice_cog, "ensure_connected_and_listening"):
+                    await voice_cog.ensure_connected_and_listening(
+                        guild, member.voice.channel, active_text_channel=active_text_ch
+                    )
+                else:
+                    await member.voice.channel.connect()
+                    mgr = voice_cog.get_manager(guild.id)
+                    await mgr.start_worker()
             except Exception as ce:
                 logger.exception("Error conectando a voz automáticamente: %s", ce)
 
 
 async def tool_speak_voice(
-    text: str, voice: Optional[str] = None, guild_id: Optional[int] = None, user_id: Optional[int] = None
+    text: str,
+    voice: Optional[str] = None,
+    guild_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    text_channel_id: Optional[int] = None,
 ) -> str:
     """Sintetiza texto en voz neuronal y lo reproduce en el canal de voz actual."""
     if not _DISCORD_BOT_INSTANCE:
@@ -5132,7 +5166,7 @@ async def tool_speak_voice(
     if not voice_cog:
         return "❌ Módulo de Voz & TTS no cargado."
 
-    await _ensure_voice_connected(guild, user_id, voice_cog)
+    await _ensure_voice_connected(guild, user_id, voice_cog, text_channel_id=text_channel_id)
 
     if not guild.voice_client:
         return "❌ OrionXn no está conectado a un canal de voz. Conéctate primero o usa voice_join."
@@ -5399,8 +5433,9 @@ async def tool_media_clipper(
         )
         await asyncio.wait_for(proc.communicate(), timeout=45)
 
-        raw_p = Path(raw_video)
-        if not raw_p.exists() or raw_p.stat().st_size == 0:
+        raw_exists = await asyncio.to_thread(os.path.exists, raw_video)
+        raw_size = await asyncio.to_thread(os.path.getsize, raw_video) if raw_exists else 0
+        if not raw_exists or raw_size == 0:
             # Fallback a descarga directa por ffmpeg
             raw_video = url
 
@@ -5411,11 +5446,12 @@ async def tool_media_clipper(
         )
         await asyncio.wait_for(proc2.communicate(), timeout=35)
 
-        out_p = Path(out_file)
-        if not out_p.exists() or out_p.stat().st_size == 0:
+        out_exists = await asyncio.to_thread(os.path.exists, out_file)
+        out_size = await asyncio.to_thread(os.path.getsize, out_file) if out_exists else 0
+        if not out_exists or out_size == 0:
             return "❌ Falló el procesamiento multimedia con ffmpeg."
 
-        file_size_mb = out_p.stat().st_size / (1024 * 1024)
+        file_size_mb = out_size / (1024 * 1024)
         if file_size_mb > 24:
             return f"❌ El archivo procesado ({file_size_mb:.1f} MB) excede el límite de carga de Discord (25 MB)."
 
@@ -7422,11 +7458,13 @@ async def _disp_play_anime(args: Dict[str, Any], perm: int, uid: int, cid: int) 
 
 
 async def _disp_voice_join(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:
-    return await tool_join_voice(channel_id=args.get("channel_id"), user_id=uid)
+    return await tool_join_voice(channel_id=args.get("channel_id"), user_id=uid, text_channel_id=cid)
 
 
 async def _disp_voice_speak(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:
-    return await tool_speak_voice(text=args.get("text", ""), voice=args.get("voice"), user_id=uid)
+    return await tool_speak_voice(
+        text=args.get("text", ""), voice=args.get("voice"), user_id=uid, text_channel_id=cid
+    )
 
 
 async def _disp_discord_find_member(args: Dict[str, Any], perm: int, uid: int, cid: int) -> str:

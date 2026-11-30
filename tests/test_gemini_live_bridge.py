@@ -297,7 +297,8 @@ def test_stop_live_session_releases_discord_player():
 
     mgr.stop_live_session()
 
-    vc.stop.assert_called_once()
+    vc.stop_playing.assert_called_once()
+    vc.stop.assert_not_called()
     assert mgr.live_session is None
 
 
@@ -560,3 +561,52 @@ def test_hotreload_voice_updates_name_and_signals_event():
     assert s.voice_name == "Puck"
     assert s._resumption_handle is None
     assert s._hotreload_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_session_sets_v1beta_api_version(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = []
+
+    class _FakeConnectCtx:
+        async def __aenter__(self):
+            s._is_running = False
+            raise RuntimeError("stop-loop")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeClient:
+        def __init__(self, *, api_key=None, http_options=None):
+            captured.append({"api_key": api_key, "http_options": http_options})
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **kwargs: _FakeConnectCtx()))
+
+    monkeypatch.setattr(bridge, "genai", SimpleNamespace(Client=_FakeClient))
+    s = _new_session()
+    await s._run_session()
+
+    assert len(captured) == 1
+    http_options = captured[0]["http_options"]
+    assert http_options is not None
+    assert http_options.base_url == "https://generativelanguage.googleapis.com"
+    assert http_options.api_version == "v1beta"
+
+
+def test_mutation_boundaries_gemini_live_fatal_error():
+    from unittest.mock import MagicMock
+
+    class CodeOnlyError(Exception):
+        code = 403
+
+    assert bridge.is_fatal_live_error(CodeOnlyError("denied")) is True
+
+    # _notify_fatal_error with None callback is safe; with callback invokes it
+    s_none = bridge.GeminiLiveSession(api_key="k", on_fatal_error=None)
+    s_none._notify_fatal_error(RuntimeError("boom"))
+
+    cb = MagicMock()
+    s_cb = bridge.GeminiLiveSession(api_key="k", on_fatal_error=cb)
+    err = RuntimeError("fatal")
+    s_cb._notify_fatal_error(err)
+    cb.assert_called_once_with(err)

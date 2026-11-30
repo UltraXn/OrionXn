@@ -1,8 +1,12 @@
 import asyncio
 import logging
+import os
+import time
 from typing import Any, Dict, List, Optional
 
 import aiohttp
+
+from orion_tools.http_pool import get_shared_http_session
 
 try:
     from config import OCI_RAG_API_KEY, OCI_RAG_BASE_URL, OCI_RAG_TIMEOUT
@@ -12,6 +16,8 @@ except ImportError:
     OCI_RAG_API_KEY = ""
 
 logger = logging.getLogger("OCI_RAG_Client")
+_CIRCUIT_OPEN_SECONDS = 60.0
+_TIMEOUT_TRIP_THRESHOLD = 2
 
 
 def _normalize_memory_entries(items: List[Any], source_tag: str) -> List[Dict[str, Any]]:
@@ -53,6 +59,8 @@ class OCIRagClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self._open_until: float = 0.0
+        self._consecutive_timeouts: int = 0
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -60,20 +68,53 @@ class OCIRagClient:
             headers["X-RAG-API-Key"] = self.api_key
         return headers
 
+    def _is_circuit_open(self) -> bool:
+        return time.monotonic() < self._open_until
+
+    def _open_circuit(self, reason: str) -> None:
+        self._open_until = time.monotonic() + _CIRCUIT_OPEN_SECONDS
+        logger.warning(f"Circuit breaker OCI RAG abierto {int(_CIRCUIT_OPEN_SECONDS)}s ({reason})")
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout_override: Optional[float] = None,
+    ) -> tuple[Optional[int], Any, str]:
+        if self._is_circuit_open():
+            return None, None, ""
+        url = f"{self.base_url}{path}"
+        req_timeout = self.timeout if timeout_override is None else aiohttp.ClientTimeout(total=timeout_override)
+        try:
+            session = await get_shared_http_session()
+            req_fn = {"GET": session.get, "POST": session.post, "DELETE": session.delete}[method]
+            req_kwargs: Dict[str, Any] = {"headers": self._get_headers(), "timeout": req_timeout}
+            if payload is not None:
+                req_kwargs["json"] = payload
+            async with req_fn(url, **req_kwargs) as resp:
+                if resp.status == 200:
+                    self._consecutive_timeouts = 0
+                    self._open_until = 0.0
+                    return 200, await resp.json(), ""
+                err_text = await resp.text()
+                if resp.status in (401, 403):
+                    self._open_circuit(f"HTTP {resp.status}")
+                return resp.status, None, err_text
+        except asyncio.TimeoutError:
+            self._consecutive_timeouts += 1
+            if self._consecutive_timeouts >= _TIMEOUT_TRIP_THRESHOLD:
+                self._open_circuit(f"{self._consecutive_timeouts} timeouts consecutivos")
+            logger.debug(f"Timeout hacia {url} ({req_timeout.total}s)")
+        except Exception as e:
+            logger.debug(f"Excepción HTTP hacia {url}: {e}")
+        return None, None, ""
+
     async def health_check(self) -> bool:
         """Verifica si el servicio RAG en OCI está activo y respondiendo."""
-        url = f"{self.base_url}/api/health"
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=self.timeout) as session,
-                session.get(url, headers=self._get_headers()) as resp,
-            ):
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data.get("status") == "ok"
-        except Exception as e:
-            logger.debug(f"Health check falló hacia {url}: {e}")
-        return False
+        status, data, _ = await self._request_json("GET", "/api/health")
+        return status == 200 and isinstance(data, dict) and data.get("status") == "ok"
 
     async def search_memory(
         self,
@@ -89,25 +130,16 @@ class OCIRagClient:
             username: Nombre de usuario con namespace (ej: 'discord:hermes').
             limit: Número máximo de resultados.
         """
-        url = f"{self.base_url}/api/memory/search"
         payload = {
             "user_message": user_message,
             "username": username,
             "limit": limit,
         }
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=self.timeout) as session,
-                session.post(url, json=payload, headers=self._get_headers()) as resp,
-            ):
-                if resp.status == 200:
-                    data = await resp.json()
-                    return _parse_search_response_data(data, limit)
-                logger.warning(f"Error {resp.status} buscando memoria en OCI: {await resp.text()}")
-        except asyncio.TimeoutError:
-            logger.debug(f"Timeout buscando memoria en OCI ({self.timeout.total}s)")
-        except Exception as e:
-            logger.warning(f"Excepción buscando memoria en OCI: {e}")
+        status, data, err_text = await self._request_json("POST", "/api/memory/search", payload=payload)
+        if status == 200:
+            return _parse_search_response_data(data, limit)
+        if status is not None:
+            logger.warning(f"Error {status} buscando memoria en OCI: {err_text}")
         return []
 
     async def add_memory(
@@ -124,24 +156,17 @@ class OCIRagClient:
             user_message: Entrada o hecho aportado por el usuario.
             assistant_response: Respuesta o síntesis del asistente.
         """
-        url = f"{self.base_url}/api/memory/add"
         payload = {
             "username": username,
             "user_message": user_message,
             "assistant_response": assistant_response,
         }
-        add_timeout = aiohttp.ClientTimeout(total=8.0)
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=add_timeout) as session,
-                session.post(url, json=payload, headers=self._get_headers()) as resp,
-            ):
-                if resp.status == 200:
-                    logger.info(f"💾 Memoria guardada en OCI para [{username}]")
-                    return True
-                logger.warning(f"Error {resp.status} al guardar memoria en OCI: {await resp.text()}")
-        except Exception as e:
-            logger.warning(f"Excepción guardando memoria en OCI: {e}")
+        status, _, err_text = await self._request_json("POST", "/api/memory/add", payload=payload, timeout_override=8.0)
+        if status == 200:
+            logger.info(f"💾 Memoria guardada en OCI para [{username}]")
+            return True
+        if status is not None:
+            logger.warning(f"Error {status} al guardar memoria en OCI: {err_text}")
         return False
 
     async def ingest_lore(
@@ -158,24 +183,19 @@ class OCIRagClient:
             content: Contenido textual completo a indexar.
             category: Categoría ('lore', 'infraestructura', 'proyectos', etc.).
         """
-        url = f"{self.base_url}/api/lore/ingest"
         payload = {
             "title": title,
             "content": content,
             "category": category,
         }
-        ingest_timeout = aiohttp.ClientTimeout(total=10.0)
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=ingest_timeout) as session,
-                session.post(url, json=payload, headers=self._get_headers()) as resp,
-            ):
-                if resp.status == 200:
-                    logger.info(f"📚 Lore ingestado en OCI: [{title}] (Categoría: {category})")
-                    return True
-                logger.warning(f"Error {resp.status} al ingestar lore en OCI: {await resp.text()}")
-        except Exception as e:
-            logger.warning(f"Excepción ingestando lore en OCI: {e}")
+        status, _, err_text = await self._request_json(
+            "POST", "/api/lore/ingest", payload=payload, timeout_override=10.0
+        )
+        if status == 200:
+            logger.info(f"📚 Lore ingestado en OCI: [{title}] (Categoría: {category})")
+            return True
+        if status is not None:
+            logger.warning(f"Error {status} al ingestar lore en OCI: {err_text}")
         return False
 
     async def delete_user_memories(self, username: str) -> bool:
@@ -185,19 +205,12 @@ class OCIRagClient:
         Args:
             username: Nombre de usuario con namespace (ej: 'discord:hermes').
         """
-        url = f"{self.base_url}/api/memory/user/{username}"
-        del_timeout = aiohttp.ClientTimeout(total=8.0)
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=del_timeout) as session,
-                session.delete(url, headers=self._get_headers()) as resp,
-            ):
-                if resp.status == 200:
-                    logger.info(f"🗑️ Memorias eliminadas en OCI para [{username}]")
-                    return True
-                logger.warning(f"Error {resp.status} al eliminar memorias en OCI: {await resp.text()}")
-        except Exception as e:
-            logger.warning(f"Excepción eliminando memorias en OCI: {e}")
+        status, _, err_text = await self._request_json("DELETE", f"/api/memory/user/{username}", timeout_override=8.0)
+        if status == 200:
+            logger.info(f"🗑️ Memorias eliminadas en OCI para [{username}]")
+            return True
+        if status is not None:
+            logger.warning(f"Error {status} al eliminar memorias en OCI: {err_text}")
         return False
 
 

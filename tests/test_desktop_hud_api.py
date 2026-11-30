@@ -302,7 +302,6 @@ def test_coding_harness_telemetry_in_desktop_hud(temp_telemetry_db: Path):
 @pytest.mark.asyncio
 async def test_coding_harness_worker_records_telemetry_spans(tmp_path: Path):
     """Verifica que CodingHarnessWorker.run_job() emita spans de telemetría a telemetry.db."""
-    import telemetry
     from coding_harness.contracts import (
         BackendKind,
         CodingBackend,
@@ -313,6 +312,8 @@ async def test_coding_harness_worker_records_telemetry_spans(tmp_path: Path):
     )
     from coding_harness.loop import CodingHarnessRunner, CodingHarnessWorker
     from coding_harness.store import CodingJobStore
+
+    import telemetry
 
     test_db = tmp_path / "telemetry_test.db"
     store_db = tmp_path / "jobs_test.db"
@@ -419,3 +420,34 @@ async def test_handle_desktop_mood_auth_validation_and_hud_reflection(tmp_path: 
     assert hud_data["mood"]["energy"] == 0.75
     assert hud_data["mood"]["patience"] == 0.65
     assert hud_data["mood"]["manual_override"] is True
+
+
+@pytest.mark.asyncio
+async def test_mutation_boundaries_api_voice_prompt_and_ws_transcript():
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from cogs.api import VoiceWSSession, build_voice_system_prompt
+    from voice_engine.text_filters import build_compact_voice_system_prompt
+
+    full_prompt = build_voice_system_prompt("normal", "Nero")
+    compact_prompt = build_compact_voice_system_prompt("normal", user_name="Nero", compact=True, is_creator=True)
+    guest_prompt = build_compact_voice_system_prompt("normal", user_name="Nero", compact=False, is_creator=False)
+    assert isinstance(full_prompt, str) and len(full_prompt) > 0
+    assert full_prompt != compact_prompt
+    assert full_prompt != guest_prompt
+
+    fake_ws = MagicMock()
+    fake_ws.send_json = AsyncMock()
+    ws_session = VoiceWSSession(
+        ws=fake_ws,
+        session_id="s-mut",
+        user_name="Nero",
+        preset_key="normal",
+        binary_audio_output=False,
+    )
+    with (
+        patch("cogs.api.normalize_audio_to_wav", return_value=b"R" * 1200),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value="Hola Orion")),
+    ):
+        ok_text = await ws_session._transcribe_audio(b"\x00" * 2000)
+    assert ok_text == "Hola Orion"

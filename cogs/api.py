@@ -269,28 +269,13 @@ def normalize_audio_to_wav(audio_data: bytes) -> bytes:
 
 def build_voice_system_prompt(preset_key: str, user_name: str = "Nero") -> str:
     """Genera el system prompt adecuado según el preset acústico y persona seleccionada."""
-    if preset_key == "sensual_salome":
-        style_prompt = (
-            "Tu tono es íntimo, dulce, meloso, coquetón y seductor. Habla con calidez colombiana suave y cercana."
-        )
-    elif preset_key == "sensual_dalia":
-        style_prompt = "Tu tono es suave, cálido, envolvente y aterciopelado. Habla con tranquilidad y afecto íntimo."
-    elif preset_key == "sensual_elvira":
-        style_prompt = "Tu tono es maduro, profundo, elegante y dominante. Habla con distinción y sensualidad sutil."
-    elif preset_key == "sensual_catalina":
-        style_prompt = "Tu tono es chileno suave, coqueta, relajada, cariñosa y cercana."
-    elif preset_key == "sensual_alvaro":
-        style_prompt = "Tu tono es de locutor nocturno de radio, grave, aterciopelado y carismático."
-    else:
-        style_prompt = "Tu tono es el de OrionXn: cercano, técnico, chileno natural, conciso y dinámico."
+    from voice_engine.text_filters import build_compact_voice_system_prompt
 
-    return (
-        f"Eres OrionXn, en conversación de voz en tiempo real con tu creador {user_name}.\n"
-        f"DIRECTIVAS ESTRICTAS PARA VOZ:\n"
-        f"1. Responde de forma hablada, fluida y concisa (1 a 3 frases máximo).\n"
-        f"2. NUNCA uses viñetas (*, -), bloques de código (```), emojis excesivos ni tablas, ya que tu respuesta será leída por un sintetizador de voz.\n"
-        f"3. {style_prompt}\n"
-        f"4. Mantén una conversación natural y envolvente con {user_name}."
+    return build_compact_voice_system_prompt(
+        preset_key,
+        user_name=user_name,
+        compact=False,
+        is_creator=True,
     )
 
 
@@ -506,26 +491,13 @@ class VoiceWSSession:
             await self.ws.send_json({"type": "stt_status", "status": "silence_ignored"})
             return None
 
+        from voice_engine.text_filters import is_meaningful_voice_transcript
+
         user_text = await transcribe_speech_audio(wav_bytes)
         user_text = user_text.strip()
         stt_elapsed = round(time.time() - t0_stt, 2)
 
-        hallucinations = (
-            "gracias por ver",
-            "gracias por su atención",
-            "suscríbete",
-            "suscribete",
-            "subtítulos",
-            "subtitulos",
-            "thank you for watching",
-            "gracias.",
-            "gracias",
-            "...",
-            "you",
-            "amara.org",
-        )
-        lower_text = user_text.lower().strip()
-        if not user_text or (len(lower_text) < 30 and any(h in lower_text for h in hallucinations)):
+        if not is_meaningful_voice_transcript(user_text):
             logger.debug(f"Descartada alucinación de Whisper en WS: '{user_text}'")
             await self.ws.send_json({"type": "stt_status", "status": "no_speech_detected"})
             return None

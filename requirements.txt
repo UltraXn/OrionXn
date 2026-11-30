@@ -26,3 +26,5 @@ google-genai>=2.34.0
 notebooklm-py>=0.8.6
 websockets>=12.0
 pyyaml>=6.0.1
+numpy>=1.26.0
+onnxruntime>=1.17.0

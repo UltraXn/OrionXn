@@ -151,11 +151,29 @@ class SemanticRouter:
         r"^(ping|test|prueba|ok|vale|dale)[\s!.?]*$",
     ]
 
+    VOICE_ACTION_PATTERNS = [
+        r"\b(?:b[uú]sca(?:me)?|rev[ií]sa(?:me)?|invest[ií]ga|cons[uú]lta)\s+(?:en\s+)?(?:internet|web|google|obsidian|vault|mem[oó]ria)\b",
+        r"\b(?:b[uú]sca(?:me)?|rev[ií]sa(?:me)?)\s+(?:mi\s+|el\s+)?(?:vault|obsidian|nota|notas)\b",
+        r"\b(?:an[oó]ta(?:me)?|gu[aá]rda(?:me)?|ap[uú]nta(?:me)?)\s+(?:esto\s+)?(?:en\s+)?(?:obsidian|vault|mem[oó]ria|recordatorios?)\b",
+        r"\b(?:recu[eé]rdame|pon(?:me)?\s+un\s+recordatorio|crea\s+un\s+recordatorio|av[ií]same\s+en)\b",
+        r"\b(?:qu[eé]|que)\s+(?:hora\s+es|d[ií]a\s+es|clima\s+hace|temperatura\s+hace)\b",
+        r"\b(?:te\s+acuerdas|recuerdas)\s+(?:de\s+)?(?:lo\s+que|cuando)\b",
+        r"\b(?:con[eé]ctate|descon[eé]ctate|[uú]nete|m[eé]tete|mu[eé]vete|movernos)\b",
+    ]
+
     def __init__(self):
         self.deep_regex = re.compile("|".join(self.DEEP_PATTERNS), re.IGNORECASE)
         self.fast_regex = re.compile("|".join(self.FAST_PATTERNS), re.IGNORECASE)
+        self.voice_action_regex = re.compile("|".join(self.VOICE_ACTION_PATTERNS), re.IGNORECASE)
 
-    def route(self, query: str, perm_level: int = 0, forced_provider: Optional[str] = None) -> Dict[str, Any]:
+    def route(
+        self,
+        query: str,
+        perm_level: int = 0,
+        forced_provider: Optional[str] = None,
+        voice_mode: bool = False,
+        has_images: bool = False,
+    ) -> Dict[str, Any]:
         # 1. Si viene forzado explícitamente por el invocador
         if forced_provider:
             return {
@@ -167,8 +185,11 @@ class SemanticRouter:
 
         # 2. Prioridad de Selección de Usuario: Si el motor tiene un proveedor fijado manualmente
         active_prov = getattr(engine, "primary_provider", config.PRIMARY_PROVIDER)
-        active_info = getattr(engine, "active_provider_info", {})
-        active_model = active_info.get("model", config.PRIMARY_MODEL)
+        active_info = getattr(engine, "active_provider_info", {}) or {}
+        if active_info.get("provider") == active_prov:
+            active_model = active_info.get("model") or config.PRIMARY_MODEL
+        else:
+            active_model = config.PRIMARY_MODEL
 
         # Si el modelo activo pertenece explícitamente a OpenRouter, alinear proveedor
         if active_model and (
@@ -180,6 +201,23 @@ class SemanticRouter:
                 active_model = active_model.split(":", 1)[1]
 
         q_clean = query.strip().lower()
+
+        cooldown_until = getattr(engine, "_cooldown_until", {}).get("groq", 0.0)
+        if (
+            voice_mode
+            and active_prov in {"auto", "omniroute", "groq"}
+            and not has_images
+            and not self.deep_regex.search(q_clean)
+            and not self.voice_action_regex.search(q_clean)
+            and getattr(config, "GROQ_API_KEY", "")
+            and time.monotonic() >= cooldown_until
+        ):
+            return {
+                "tier": "fast",
+                "provider": "groq",
+                "model": getattr(config, "VOICE_FAST_MODEL", "openai/gpt-oss-20b"),
+                "reason": "Turno conversacional de voz -> Groq Tier Rápido.",
+            }
 
         # Detección de preguntas específicas sobre el modelo o proveedor activo
         bool(re.search(r"\b(qué|que|cuál|cual)\s+(modelo|motor|proveedor)\b|\b!status\b", q_clean))
@@ -442,6 +480,11 @@ def _should_purge_multimodal(err_str: str) -> bool:
     )
 
 
+def _is_rate_limit_error(err_str: str) -> bool:
+    low = err_str.lower()
+    return "429" in low or "rate_limit" in low or "rate limit" in low or "too many requests" in low
+
+
 def _is_context_limit_error(err_str: str) -> bool:
     return any(
         kw in err_str.lower()
@@ -453,8 +496,6 @@ def _is_context_limit_error(err_str: str) -> bool:
             "too large",
             "tpm",
             "tokens per minute",
-            "rate_limit",
-            "rate limit",
         ]
     )
 
@@ -570,14 +611,38 @@ def _log_prompt_caching_usage(usage: Optional[Dict[str, Any]]) -> None:
         )
 
 
-def _build_openai_request_payload(
+def _infer_provider_from_endpoint(base_url: str, model: str) -> str:
+    low_url = (base_url or "").lower()
+    low_model = (model or "").lower()
+    if "groq.com" in low_url:
+        return "groq"
+    if (
+        "omniroute" in low_url
+        or ":20128" in low_url
+        or low_model.startswith(("antigravity/", "mcode/", "no-think/", "auto/"))
+    ):
+        return "omniroute"
+    if "claude" in low_model or "anthropic" in low_model or "claudeapikey.dev" in low_url:
+        return "claude"
+    if "gemini" in low_model:
+        return "gemini"
+    if "openrouter" in low_url:
+        return "openrouter"
+    return "openai"
+
+
+def _build_openai_payload(
+    provider: str,
     base_url: str,
     api_key: str,
     model: str,
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]],
-    temperature: float,
-    max_tokens: int,
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+    *,
+    stream: bool,
+    strip_fn: Any = None,
 ) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
     url = f"{base_url}/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -588,19 +653,30 @@ def _build_openai_request_payload(
         headers["HTTP-Referer"] = "https://github.com/orionxn/orion-agent"
         headers["X-Title"] = "OrionXn Sentinel Bot"
 
-    actual_max_tokens = max_tokens
-    if "gemini" in model.lower() or "omniroute" in base_url:
+    target_msgs = messages
+    if strip_fn is not None:
+        supports_vision = provider in {"omniroute", "gemini", "openai", "claude", "anthropic"} or (
+            provider == "openrouter" and any(v in model.lower() for v in ["gemini", "claude", "gpt-4", "vl", "omni"])
+        )
+        if not supports_vision:
+            target_msgs = strip_fn(target_msgs)
+
+    actual_max_tokens = config.MAX_TOKENS if max_tokens is None else max_tokens
+    if provider == "groq":
+        actual_max_tokens = min(actual_max_tokens, 4096)
+    elif provider in {"omniroute", "claude", "anthropic"} or "gemini" in model.lower() or "omniroute" in base_url:
         actual_max_tokens = max(actual_max_tokens, 8192)
 
+    actual_temperature = config.TEMPERATURE if temperature is None else temperature
     payload: Dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": target_msgs,
         "max_tokens": actual_max_tokens,
-        "stream": False,
+        "stream": stream,
     }
     # claudeapikey.dev y Claude Sonnet 5.5 rechazan peticiones con temperatura personalizada (HTTP 400)
     if "claude" not in model.lower() and "claudeapikey.dev" not in base_url and "anthropic" not in model.lower():
-        payload["temperature"] = temperature
+        payload["temperature"] = actual_temperature
     if tools:
         payload["tools"] = sorted(tools, key=lambda t: t.get("function", {}).get("name", ""))
         payload["tool_choice"] = "auto"
@@ -608,7 +684,34 @@ def _build_openai_request_payload(
     if "openrouter.ai" in base_url or "claude" in model.lower() or "anthropic" in model.lower():
         payload["cache_control"] = {"type": "ephemeral"}
 
+    if provider == "groq" and model.lower().startswith("openai/gpt-oss-"):
+        payload["reasoning_effort"] = "low"
+
     return url, headers, payload
+
+
+def _build_openai_request_payload(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    temperature: Optional[float],
+    max_tokens: Optional[int],
+    provider: str = "",
+) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
+    resolved_provider = provider or _infer_provider_from_endpoint(base_url, model)
+    return _build_openai_payload(
+        provider=resolved_provider,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        messages=messages,
+        tools=tools,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        stream=False,
+    )
 
 
 def _update_tool_calls_dict(tool_calls: list, tool_calls_dict: Dict[int, Dict[str, Any]]) -> None:
@@ -743,46 +846,18 @@ def _build_streaming_payload(
     tools: Optional[List[Dict[str, Any]]],
     strip_fn: Any,
 ) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
-    url = f"{prov_cfg['base_url']}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if prov_cfg["api_key"] and prov_cfg["api_key"] != "not-needed":
-        headers["Authorization"] = f"Bearer {prov_cfg['api_key']}"
-
-    if "openrouter.ai" in prov_cfg["base_url"]:
-        headers["HTTP-Referer"] = "https://github.com/orionxn/orion-agent"
-        headers["X-Title"] = "OrionXn Sentinel Bot"
-
-    stream_msgs = clean_messages
-    supports_vision = provider in {"omniroute", "gemini", "openai", "claude", "anthropic"} or (
-        provider == "openrouter"
-        and any(v in prov_cfg["default_model"].lower() for v in ["gemini", "claude", "gpt-4", "vl", "omni"])
+    return _build_openai_payload(
+        provider=provider,
+        base_url=prov_cfg["base_url"],
+        api_key=prov_cfg["api_key"],
+        model=prov_cfg["default_model"],
+        messages=clean_messages,
+        tools=tools,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        stream=True,
+        strip_fn=strip_fn,
     )
-    if not supports_vision:
-        stream_msgs = strip_fn(stream_msgs)
-
-    stream_max_tokens = max_tokens or config.MAX_TOKENS
-    if provider in {"omniroute", "claude", "anthropic"} or "gemini" in prov_cfg["default_model"].lower():
-        stream_max_tokens = max(stream_max_tokens, 8192)
-
-    payload: Dict[str, Any] = {
-        "model": prov_cfg["default_model"],
-        "messages": stream_msgs,
-        "temperature": temperature or config.TEMPERATURE,
-        "max_tokens": stream_max_tokens,
-        "stream": True,
-    }
-    if tools:
-        payload["tools"] = sorted(tools, key=lambda t: t.get("function", {}).get("name", ""))
-        payload["tool_choice"] = "auto"
-
-    if (
-        "openrouter.ai" in prov_cfg["base_url"]
-        or "claude" in prov_cfg["default_model"].lower()
-        or "anthropic" in prov_cfg["default_model"].lower()
-    ):
-        payload["cache_control"] = {"type": "ephemeral"}
-
-    return url, headers, payload
 
 
 def _handle_think_tag_split(raw_c: str) -> Tuple[List[Dict[str, str]], bool]:
@@ -920,6 +995,8 @@ class HybridInferenceEngine:
     def __init__(self):
         self.primary_provider = config.PRIMARY_PROVIDER.lower()
         self.fallback_providers = [p.strip().lower() for p in config.FALLBACK_PROVIDERS if p.strip()]
+        self.active_provider_info: Dict[str, Any] = {}
+        self._cooldown_until: Dict[str, float] = {}
         self._http_session: Optional[aiohttp.ClientSession] = None
         self._http_loop: Optional[asyncio.AbstractEventLoop] = None
         try:
@@ -948,7 +1025,8 @@ class HybridInferenceEngine:
 
     def _get_provider_config(self, provider_name: str, requested_model: Optional[str] = None) -> Dict[str, Any]:
         p = provider_name.lower()
-        active_m = self.active_provider_info.get("model") if getattr(self, "active_provider_info", None) else None
+        active_info = getattr(self, "active_provider_info", None) or {}
+        active_m = active_info.get("model") if active_info.get("provider") == p else None
         model_to_use = requested_model or (active_m if getattr(self, "primary_provider", "").lower() == p else None)
 
         if p == "deepseek":
@@ -1024,7 +1102,7 @@ class HybridInferenceEngine:
             return {
                 "base_url": config.OMNIROUTE_BASE_URL.rstrip("/"),
                 "api_key": config.OMNIROUTE_API_KEY,
-                "default_model": config.PRIMARY_MODEL,
+                "default_model": model_to_use or config.PRIMARY_MODEL,
                 "type": "openai",
             }
 
@@ -1056,6 +1134,25 @@ class HybridInferenceEngine:
                 chain.append(fb)
 
         return chain
+
+    def _record_cooldown(self, provider: str, seconds: float = 30.0) -> None:
+        if not hasattr(self, "_cooldown_until") or self._cooldown_until is None:
+            self._cooldown_until = {}
+        self._cooldown_until[provider.lower()] = time.monotonic() + seconds
+
+    def _resolve_chain(self, forced_provider: Optional[str], strict_provider: bool = False) -> List[str]:
+        if forced_provider:
+            fp = forced_provider.lower()
+            if strict_provider:
+                return [fp]
+            chain = [fp] + [p for p in self._get_call_chain() if p != fp]
+        else:
+            chain = self._get_call_chain()
+
+        cooldowns = getattr(self, "_cooldown_until", None) or {}
+        now = time.monotonic()
+        active = [p for p in chain if now >= cooldowns.get(p, 0.0)]
+        return active if active else chain
 
     def strip_multimodal_for_text_provider(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -1180,20 +1277,21 @@ class HybridInferenceEngine:
             rec_max_toks = (
                 min(max_tokens or config.MAX_TOKENS, 4096) if provider == "groq" else (max_tokens or config.MAX_TOKENS)
             )
+            eff_temp = config.TEMPERATURE if temperature is None else temperature
             res = await self._call_openai_compatible(
                 base_url=prov_cfg["base_url"],
                 api_key=prov_cfg["api_key"],
                 model=prov_cfg["default_model"],
                 messages=emergency_msgs,
                 tools=tools,
-                temperature=temperature or config.TEMPERATURE,
+                temperature=eff_temp,
                 max_tokens=rec_max_toks,
             )
             res = await self._auto_continue_truncated_completion(
                 result=res,
                 prov_cfg=prov_cfg,
                 clean_messages=emergency_msgs,
-                temperature=temperature or config.TEMPERATURE,
+                temperature=eff_temp,
                 max_tokens=rec_max_toks,
             )
             logger.info(f"✅ [Inferencia Auto-Recuperación Éxito] Proveedor: {provider}")
@@ -1331,15 +1429,11 @@ class HybridInferenceEngine:
         strict_provider: bool = False,
         allow_emergency_recovery: bool = True,
         timeout_override: Optional[float] = None,
+        requested_model: Optional[str] = None,
+        model_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Ejecuta una llamada de completación con fallback automático en cascada y auto-recuperación ante límites de contexto / 400."""
-        if forced_provider:
-            if strict_provider:
-                chain = [forced_provider.lower()]
-            else:
-                chain = [forced_provider.lower()] + [p for p in self._get_call_chain() if p != forced_provider.lower()]
-        else:
-            chain = self._get_call_chain()
+        chain = self._resolve_chain(forced_provider, strict_provider=strict_provider)
 
         messages = _try_compact_messages(getattr(self, "_compactor", None), messages)
         clean_messages = self.sanitize_messages_for_api(messages)
@@ -1347,9 +1441,11 @@ class HybridInferenceEngine:
         failed_providers = []
         attempt = 0
         prev_failed: Optional[str] = None
+        eff_temp = config.TEMPERATURE if temperature is None else temperature
 
         for provider in chain:
-            prov_cfg = self._get_provider_config(provider)
+            scoped_model = requested_model if (model_provider and provider == model_provider.lower()) else None
+            prov_cfg = self._get_provider_config(provider, requested_model=scoped_model)
             if prov_cfg["type"] != "omniroute" and not prov_cfg["api_key"]:
                 continue
 
@@ -1377,7 +1473,7 @@ class HybridInferenceEngine:
                     model=prov_cfg["default_model"],
                     messages=target_msgs,
                     tools=p_tools,
-                    temperature=temperature or config.TEMPERATURE,
+                    temperature=eff_temp,
                     max_tokens=p_max_toks,
                     timeout_override=timeout_override,
                 )
@@ -1386,7 +1482,7 @@ class HybridInferenceEngine:
                     result=result,
                     prov_cfg=prov_cfg,
                     clean_messages=target_msgs,
-                    temperature=temperature or config.TEMPERATURE,
+                    temperature=eff_temp,
                     max_tokens=p_max_toks,
                 )
 
@@ -1396,13 +1492,15 @@ class HybridInferenceEngine:
                 llm_span.end()
                 self._record_langfuse_trace(provider, prov_cfg["default_model"], target_msgs, result, latency)
 
-                self.active_provider_info = {
+                provider_info = {
                     "provider": provider,
                     "model": prov_cfg["default_model"],
                     "latency": latency,
                 }
+                if not forced_provider and not model_provider:
+                    self.active_provider_info = provider_info
                 if isinstance(result, dict):
-                    result["_provider_info"] = self.active_provider_info
+                    result["_provider_info"] = provider_info
                 return result
             except Exception as e:
                 err_str = str(e)
@@ -1411,6 +1509,9 @@ class HybridInferenceEngine:
                 llm_span.end(error=e)
                 prev_failed = provider
 
+                if _is_rate_limit_error(err_str):
+                    self._record_cooldown(provider, 30.0)
+
                 if strict_provider:
                     raise e
 
@@ -1418,7 +1519,7 @@ class HybridInferenceEngine:
                     logger.info("🧹 [Fallback Multimodal] Eliminando adjuntos de imagen...")
                     clean_messages = self.strip_multimodal_for_text_provider(clean_messages)
 
-                if allow_emergency_recovery and _is_context_limit_error(err_str):
+                if allow_emergency_recovery and not _is_rate_limit_error(err_str) and _is_context_limit_error(err_str):
                     try:
                         rec_res = await self._attempt_emergency_recovery(
                             clean_messages, provider, prov_cfg, tools, temperature, max_tokens, attempt
@@ -1512,17 +1613,18 @@ class HybridInferenceEngine:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         forced_provider: Optional[str] = None,
+        *,
+        requested_model: Optional[str] = None,
+        model_provider: Optional[str] = None,
+        stream_timeout: float = 90.0,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Streaming asíncrono de tokens, razonamiento y tool_calls."""
-        if forced_provider:
-            chain = [forced_provider.lower()] + [p for p in self._get_call_chain() if p != forced_provider.lower()]
-        else:
-            chain = self._get_call_chain()
-
+        chain = self._resolve_chain(forced_provider, strict_provider=False)
         clean_messages = self.sanitize_messages_for_api(messages)
 
         for provider in chain:
-            prov_cfg = self._get_provider_config(provider)
+            scoped_model = requested_model if (model_provider and provider == model_provider.lower()) else None
+            prov_cfg = self._get_provider_config(provider, requested_model=scoped_model)
             if prov_cfg["type"] != "omniroute" and not prov_cfg["api_key"]:
                 continue
 
@@ -1536,24 +1638,34 @@ class HybridInferenceEngine:
                     tools,
                     self.strip_multimodal_for_text_provider,
                 )
-                timeout_sec = 90
+                req_timeout = aiohttp.ClientTimeout(total=None, connect=5.0, sock_read=stream_timeout)
                 session = await self._get_http_session()
-                async with session.post(
-                    url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
-                ) as resp:
+                async with session.post(url, headers=headers, json=payload, timeout=req_timeout) as resp:
                     if resp.status != 200:
                         text = await resp.text()
+                        if resp.status == 429:
+                            self._record_cooldown(provider, 30.0)
                         raise RuntimeError(f"HTTP {resp.status} streaming en {provider}: {text[:150]}")
 
-                    self.active_provider_info = {"provider": provider, "model": prov_cfg["default_model"]}
+                    if not forced_provider and not model_provider:
+                        self.active_provider_info = {"provider": provider, "model": prov_cfg["default_model"]}
                     async for item in _consume_streaming_response(resp, prov_cfg["default_model"], provider):
                         yield item
                     return
             except Exception as e:
+                if _is_rate_limit_error(str(e)):
+                    self._record_cooldown(provider, 30.0)
                 logger.warning(f"⚠️ [Fallo Streaming Proveedor: {provider}]: {e}. Intentando fallback...")
 
         fallback_res = await self.chat_completion(
-            messages, tools, temperature, max_tokens, forced_provider=forced_provider
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            forced_provider=forced_provider,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            timeout_override=stream_timeout,
         )
         async for item in _yield_non_streaming_fallback(fallback_res):
             yield item

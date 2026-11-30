@@ -88,6 +88,33 @@ RECONNECT_BACKOFF_MIN_S = 0.5
 RECONNECT_BACKOFF_MAX_S = 15.0
 STABLE_SESSION_S = 30.0  # una sesión que duró más que esto resetea el backoff
 MAX_RESUME_FAILURES = 2  # tras N fallos seguidos con handle, se abre sesión nueva
+MAX_CONSECUTIVE_CONNECT_FAILURES = 4
+
+_FATAL_LIVE_ERROR_MARKERS = (
+    "prepayment credits are depleted",
+    "insufficient_quota",
+    "quota exceeded",
+    "billing",
+    "api_key_invalid",
+    "api key not valid",
+    "permission_denied",
+    "unauthenticated",
+    "unauthorized",
+    "not found for api version",
+    "model not found",
+)
+
+
+def is_fatal_live_error(exc: BaseException) -> bool:
+    """Identifica errores no recuperables de Gemini Live (créditos agotados, auth o modelo inválido)."""
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code in (401, 403, 404, 1008):
+        return True
+    blob = f"{exc!r} {exc}".lower()
+    if any(marker in blob for marker in _FATAL_LIVE_ERROR_MARKERS):
+        return True
+    return any(code in blob for code in ("401 ", "403 ", "404 ", " 401", " 403", " 404"))
+
 
 _BIG_ENDIAN = sys.byteorder == "big"
 
@@ -588,6 +615,7 @@ class GenericLiveSession:
         on_interrupted: Optional[Callable[[], None]] = None,
         on_tool_call: Optional[Callable[[str, dict, Any], None]] = None,
         on_turn_complete: Optional[Callable[[], None]] = None,
+        on_fatal_error: Optional[Callable[[Exception], Any]] = None,
         permission_level: Union[int, Callable[[], int]] = COMMUNITY_PERMISSION_LEVEL,
     ):
         """`permission_level`: nivel fijo o función evaluada en CADA llamada a tool de memoria
@@ -609,6 +637,7 @@ class GenericLiveSession:
         self.on_interrupted = on_interrupted
         self.on_tool_call = on_tool_call
         self.on_turn_complete = on_turn_complete
+        self.on_fatal_error = on_fatal_error
 
         default_decls, default_handlers = get_default_tools()
         self.tools = tools if tools is not None else default_decls
@@ -632,6 +661,7 @@ class GenericLiveSession:
         self._resumption_handle: Optional[str] = None
         self._hotreload_event = asyncio.Event()
         self._tool_tasks: dict[Optional[str], asyncio.Task] = {}
+        self._fatal_tasks: set[asyncio.Task[Any]] = set()
 
     def _current_permission_level(self) -> int:
         """[event loop] Nivel de quien puede oír la respuesta. Ante cualquier fallo: denegar."""
@@ -777,21 +807,36 @@ class GenericLiveSession:
             config_kwargs["tools"] = [types.Tool(function_declarations=self.tools)]
         return types.LiveConnectConfig(**config_kwargs)
 
+    def _notify_fatal_error(self, exc: Exception) -> None:
+        if not self.on_fatal_error:
+            return
+        try:
+            res = self.on_fatal_error(exc)
+            if inspect.isawaitable(res):
+                task = asyncio.ensure_future(res)
+                self._fatal_tasks.add(task)
+                task.add_done_callback(self._fatal_tasks.discard)
+        except Exception as cb_err:
+            logger.warning(f"⚠️ [Gemini Live] Error ejecutando callback on_fatal_error: {cb_err}")
+
     async def _run_session(self):
         if not genai or not types:
             logger.error("google-genai no está instalado. No se puede iniciar Gemini Live.")
             return
         if not self.api_key:
             logger.error("GEMINI_LIVE_API_KEY no está configurada.")
+            self._is_running = False
+            self._notify_fatal_error(RuntimeError("GEMINI_LIVE_API_KEY no está configurada"))
             return
 
         self._client = genai.Client(
             api_key=self.api_key,
-            http_options=types.HttpOptions(base_url="https://generativelanguage.googleapis.com"),
+            http_options=types.HttpOptions(base_url="https://generativelanguage.googleapis.com", api_version="v1beta"),
         )
         loop = asyncio.get_running_loop()
         backoff = RECONNECT_BACKOFF_MIN_S
         resume_failures = 0
+        consecutive_failures = 0
 
         while self._is_running:
             started = loop.time()
@@ -804,15 +849,18 @@ class GenericLiveSession:
                 async with self._client.aio.live.connect(model=self.model, config=self._build_live_config()) as session:
                     logger.info("✅ [Gemini Live] Sesión WebSocket establecida y lista.")
                     resume_failures = 0
+                    consecutive_failures = 0
                     await self._pump(session)
             except asyncio.CancelledError:
                 raise
             except _GoAwayReconnect as e:
                 logger.info(f"🔁 [Gemini Live] go_away del servidor ({e}). Reconectando con reanudación.")
                 backoff = 0.0
+                consecutive_failures = 0
             except _HotReloadReconnect as e:
                 logger.info(f"🔄 [Gemini Live] {e}. Reconectando inmediatamente con nueva voz...")
                 backoff = 0.0
+                consecutive_failures = 0
             except Exception as e:
                 if resumed and loop.time() - started < STABLE_SESSION_S:
                     resume_failures += 1
@@ -820,6 +868,12 @@ class GenericLiveSession:
                         logger.warning("⚠️ [Gemini Live] Handle de reanudación inválido. Abriendo sesión nueva.")
                         self._resumption_handle = None
                         resume_failures = 0
+                consecutive_failures += 1
+                if is_fatal_live_error(e) or consecutive_failures >= MAX_CONSECUTIVE_CONNECT_FAILURES:
+                    logger.error(f"❌ [Gemini Live] Error fatal no recuperable ({e!r}). Deteniendo sesión Live.")
+                    self._is_running = False
+                    self._notify_fatal_error(e)
+                    break
                 logger.warning(f"⚠️ [Gemini Live] Sesión caída: {e!r}. Reintentando en {backoff:.1f}s...")
             finally:
                 self._cancel_tool_tasks()
@@ -829,6 +883,7 @@ class GenericLiveSession:
                 break
             if loop.time() - started > STABLE_SESSION_S:
                 backoff = RECONNECT_BACKOFF_MIN_S
+                consecutive_failures = 0
             await asyncio.sleep(backoff)
             backoff = min(max(backoff * 2, RECONNECT_BACKOFF_MIN_S), RECONNECT_BACKOFF_MAX_S)
 
@@ -1069,6 +1124,7 @@ class GeminiLiveSession(GenericLiveSession):
         on_interrupted: Optional[Callable[[], None]] = None,
         on_tool_call: Optional[Callable[[str, dict, Any], None]] = None,
         on_turn_complete: Optional[Callable[[], None]] = None,
+        on_fatal_error: Optional[Callable[[Exception], Any]] = None,
         permission_level: Union[int, Callable[[], int]] = COMMUNITY_PERMISSION_LEVEL,
     ):
         discord_instruction = system_instruction or (
@@ -1093,6 +1149,7 @@ class GeminiLiveSession(GenericLiveSession):
             on_interrupted=on_interrupted,
             on_tool_call=on_tool_call,
             on_turn_complete=on_turn_complete,
+            on_fatal_error=on_fatal_error,
             permission_level=permission_level,
         )
         self.audio_source = GeminiLiveAudioSource()

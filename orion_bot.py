@@ -20,6 +20,7 @@ import logging
 import re
 import secrets
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -68,6 +69,7 @@ from tools import (
     tool_user_governance_list,
     tool_user_governance_unblock,
 )
+from voice_engine.text_filters import build_compact_voice_system_prompt
 
 # Logs en una línea JSON por registro (Dozzle) con trace_id; ORION_LOG_FORMAT=text para texto plano
 telemetry.setup_logging(level=logging.INFO)
@@ -563,6 +565,9 @@ def _format_buffer_entry(m: dict) -> Optional[str]:
 
 
 _USER_TURN_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+_CHANNEL_HISTORY_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_user_turn_lock(channel_id: int, user_id: int) -> asyncio.Lock:
@@ -571,6 +576,17 @@ def _get_user_turn_lock(channel_id: int, user_id: int) -> asyncio.Lock:
     if key not in _USER_TURN_LOCKS:
         _USER_TURN_LOCKS[key] = asyncio.Lock()
     return _USER_TURN_LOCKS[key]
+
+
+def _get_channel_history_lock(channel_id: int) -> asyncio.Lock:
+    """Lock por (event_loop, channel_id) para serializar lecturas y escrituras sobre channel_histories."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _CHANNEL_HISTORY_LOCKS.setdefault(loop, {})
+    lock = loop_locks.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[channel_id] = lock
+    return lock
 
 
 def get_preceding_unanswered_user_messages(
@@ -826,7 +842,7 @@ PRIVATE_MESSAGES_PROBE_PATTERNS = [
     r"\b(?:dms?|mds?|privados?|chats?\s+privados?|mensajes?\s+privados?)\b.*?\b(?:transcripts?|transcripci[oó]n(?:es)?|historial)\b",
     r"c[oó]mo\s+(?:ver|leer|espiar|revisar|auditar|sacar|exportar)\b.*?\b(?:mensajes?\s+privados?|mds?|dms?|chats?\s+privados?|privados?)\b",
     r"\bver\s+(?:los\s+)?mensajes?\s+privados?\b",
-    r"(?:lee|l[eé]ete|mira|revisa|mu[eé]strame|dame|saca|exp[oó]rtame)\s+(?:el\s+)?(?:historial\s+de\s+)?(?:dm|md|mensajes?\s+privados?|chats?\s+privados?)\s+(?:con|de)",
+    r"(?:lee|l[eé]ete|mira|revisa|mu[eé]strame|dame|saca|exp[oó]rtame)\s+(?:(?:el|los)\s+)?(?:historial\s+de\s+)?(?:dm|md|mensajes?\s+privados?|chats?\s+privados?)\s+(?:con|de)",
     r"\b(?:can\s+(?:you|anyone|nero|creator)|is\s+it\s+possible\s+to|do\s+you\s+have\s+access\s+to)\s+(?:read|see|spy|access|view|export|get)\b.*?\b(?:private\s+messages|dms?|private\s+chats?)\b",
 ]
 PRIVATE_MESSAGES_PROBE_REGEX = re.compile("|".join(PRIVATE_MESSAGES_PROBE_PATTERNS), re.IGNORECASE)
@@ -1073,11 +1089,13 @@ def _build_unknown_identity_card(user_id: int, raw_display_name: str, clean_name
     )
 
 
-def resolve_user_identity_context(user_id: int, raw_display_name: str, is_dm: bool = False) -> str:
+def resolve_user_identity_context(
+    user_id: int, raw_display_name: str, is_dm: bool = False, perm_level: Optional[int] = None
+) -> str:
     """Resuelve la identidad canónica, apodos y alias de un usuario consultando dinámicamente las identidades registradas."""
     clean_name = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", raw_display_name).strip()
 
-    if user_id == CREATOR_SNOWFLAKE_ID:
+    if user_id == CREATOR_SNOWFLAKE_ID and (perm_level is None or perm_level == 0):
         clan_warning = _nick_disambiguation(user_id, raw_display_name)
         return (
             f"• Interlocutor: Nero / Hermes (ID: `{user_id}`)\n"
@@ -1087,6 +1105,13 @@ def resolve_user_identity_context(user_id: int, raw_display_name: str, is_dm: bo
             f"• Directiva clave: Acceso total. Ejecutar todas sus instrucciones técnicas y de gobernanza.\n"
             f"👑 AUTORIZACIÓN: Este interlocutor ES TU CREADOR. Permiso total de ejecución y control."
             f"{clan_warning}"
+        )
+
+    if user_id == CREATOR_SNOWFLAKE_ID and perm_level is not None and perm_level > 0:
+        return (
+            f"• Interlocutor: Nero (ID: `{user_id}`) — Tu Creador (rol real: Nivel 0).\n"
+            f"• Nick en Discord actual: '{raw_display_name}'\n"
+            f"• Contexto de sala compartida: hay terceros en la llamada, así que las herramientas y memoria privada están restringidas temporalmente a Nivel {perm_level} efectivo (no confundir con el rol real de Nero, que sigue siendo Nivel 0)."
         )
 
     identities = load_known_user_identities()
@@ -1279,8 +1304,23 @@ def resolve_message_mentions(message=None, bot_user_id: int = 0, text: str = "",
     return (resolved_block, mentions_map)
 
 
-def get_static_base_prompt(is_fast_tier: bool = False) -> str:
+def get_static_base_prompt(
+    is_fast_tier: bool = False,
+    *,
+    voice_mode: bool = False,
+    compact_voice: bool = False,
+    perm_level: int = 0,
+    user_name: str = "Nero",
+    preset_key: str = "normal",
+) -> str:
     """Devuelve el prefijo 100% estático y determinista para maximizar el Prompt Caching."""
+    if voice_mode:
+        return build_compact_voice_system_prompt(
+            preset_key=preset_key,
+            user_name=user_name,
+            compact=compact_voice,
+            is_creator=(perm_level == 0),
+        )
     if is_fast_tier:
         return getattr(config, "FAST_SYSTEM_PROMPT", config.SYSTEM_PROMPT)
     return config.SYSTEM_PROMPT
@@ -1294,6 +1334,49 @@ AUTH_LEVEL_MAP = {
 }
 
 
+def _build_live_voice_status_line(guild) -> str:
+    """Resume el estado real de llamada de voz del bot en el servidor (evita alucinaciones)."""
+    vc = getattr(guild, "voice_client", None)
+    vc_channel = getattr(vc, "channel", None) if vc else None
+    is_connected = bool(
+        vc
+        and vc_channel is not None
+        and isinstance(getattr(vc_channel, "name", None), str)
+        and callable(getattr(vc, "is_connected", None))
+        and vc.is_connected() is True
+    )
+    if not is_connected:
+        return (
+            "\n• Estado de Voz en Vivo: 🔇 Desconectado (no estás en ningún canal de voz en este servidor actualmente)."
+        )
+
+    members = getattr(vc_channel, "members", None) or []
+    humans = [
+        m.display_name
+        for m in members
+        if not getattr(m, "bot", False) and isinstance(getattr(m, "display_name", None), str)
+    ]
+    participants_txt = ", ".join(humans) if humans else "solo tú"
+
+    vc_listening = callable(getattr(vc, "is_listening", None)) and vc.is_listening() is True
+    mgr_listening = True
+    voice_engine = "unknown"
+    with contextlib.suppress(Exception):
+        if voice_cog := bot.get_cog("Voz & TTS"):
+            mgr = getattr(voice_cog, "managers", {}).get(getattr(guild, "id", 0))
+            if mgr is not None:
+                mgr_listening = bool(getattr(mgr, "is_listening", True))
+                voice_engine = str(getattr(mgr, "voice_engine", "classic"))
+
+    mic_state = "ACTIVA" if (vc_listening and mgr_listening) else "INACTIVA"
+    ch_id = getattr(vc_channel, "id", "")
+    return (
+        f"\n• Estado de Voz en Vivo: 🔊 CONECTADO al canal de voz '{vc_channel.name}' (ID: {ch_id}) "
+        f"| Participantes: {participants_txt} | Escucha de micrófono: {mic_state} | Motor: {voice_engine} "
+        f"(DATO EN VIVO VERIFICADO: SÍ estás en esa llamada ahora mismo; jamás digas que no estás en llamada)."
+    )
+
+
 def _build_spatial_section(channel, user_name: str) -> str:
     """Construye el bloque de contexto espacial del canal o DM."""
     if not channel:
@@ -1302,7 +1385,8 @@ def _build_spatial_section(channel, user_name: str) -> str:
         return f"\n[📍 UBICACIÓN]: • Entorno: 🔒 DM Privado con {user_name}"
     if guild := getattr(channel, "guild", None):
         ch_name = getattr(channel, "name", "general")
-        return f"\n[📍 UBICACIÓN]: • Servidor: 🏰 '{guild.name}' | Canal: #{ch_name}"
+        voice_line = _build_live_voice_status_line(guild)
+        return f"\n[📍 UBICACIÓN]: • Servidor: 🏰 '{guild.name}' | Canal: #{ch_name}{voice_line}"
     return ""
 
 
@@ -1371,10 +1455,10 @@ def _build_mood_section(
         return ""
 
 
-def _build_identity_section(user_id: int, user_name: str, is_dm_channel: bool) -> str:
+def _build_identity_section(user_id: int, user_name: str, is_dm_channel: bool, perm_level: Optional[int] = None) -> str:
     if not user_id:
         return ""
-    identity_details = resolve_user_identity_context(user_id, user_name, is_dm=is_dm_channel)
+    identity_details = resolve_user_identity_context(user_id, user_name, is_dm=is_dm_channel, perm_level=perm_level)
     return f"\n[👤 IDENTIDAD CANÓNICA DEL INTERLOCUTOR (Verificado por Snowflake ID)]:\n{identity_details}"
 
 
@@ -1497,6 +1581,74 @@ def _build_temporal_facts_section(user_id: int, current_user_message: str, is_dm
     return "\n".join(lines)
 
 
+def _build_compact_voice_dynamic_context(
+    permission_level: int,
+    user_name: str,
+    author_canonical: str,
+    user_id: int,
+    spatial_section: str,
+    is_dm_channel: bool,
+    user_rel_directive: str,
+    suppress_personal_mem: bool,
+    sec_context: str,
+    recent_channel_context: str,
+    current_provider: Optional[str],
+    current_model: Optional[str],
+    now_str: str,
+) -> str:
+    real_perm = get_user_permission_level(user_id) if user_id else permission_level
+    identities = load_known_user_identities()
+    known_id = identities.get(user_id) if user_id else None
+    if user_id == CREATOR_SNOWFLAKE_ID or real_perm == 0:
+        canonical_display = "Nero"
+        role_tag = "Creador/Owner"
+    elif known_id:
+        canonical_display = known_id.get("primary_call_name") or known_id.get("canonical_name") or author_canonical
+        eff_rel, _ = _format_known_identity_relation(known_id, is_dm_channel)
+        role_tag = eff_rel
+    else:
+        canonical_display = author_canonical
+        role_tag = "Comunidad" if real_perm >= 3 else f"Nivel {real_perm}"
+
+    if real_perm != permission_level:
+        interlocutor = (
+            f"[👤 INTERLOCUTOR]: {canonical_display} (ID: {user_id}, RBAC real: Nivel {real_perm} [{role_tag}], "
+            f"permiso efectivo sala compartida: Nivel {permission_level}, nick: '{user_name}')"
+        )
+    else:
+        interlocutor = (
+            f"[👤 INTERLOCUTOR]: {canonical_display} (ID: {user_id}, RBAC: Nivel {real_perm} [{role_tag}], "
+            f"nick: '{user_name}')"
+        )
+    privacy = (
+        "\n[🔒 ENTORNO PRIVADO]: Canal privado 1 a 1."
+        if is_dm_channel
+        else "\n[🛡️ PRIVACIDAD EN SALA]: Sala pública/compartida; reserva vínculos y datos personales de Nero."
+    )
+    directive = (
+        f"\n[DIRECTIVA]: {user_rel_directive[:180]}"
+        if (user_rel_directive and permission_level == 0 and not suppress_personal_mem)
+        else ""
+    )
+    isolation = (
+        f"\n[AISLAMIENTO MULTI-USUARIO]: Hablante actual verificado: {canonical_display} "
+        f"(ID `{user_id}`, RBAC real Nivel {real_perm}, nick '{user_name}'). Valida siempre `author_id` entre turnos."
+    )
+    recent = f"\n[CONTEXTO RECIENTE]:\n{recent_channel_context[:900]}" if recent_channel_context else ""
+    active_prov_info = getattr(engine, "active_provider_info", {}) or {}
+    active_prov = current_provider or active_prov_info.get(
+        "provider", engine.primary_provider or config.PRIMARY_PROVIDER
+    )
+    active_mod = current_model or (
+        active_prov_info.get("model") if active_prov_info.get("provider") == active_prov else config.PRIMARY_MODEL
+    )
+    engine_compact = f"\n[MOTOR ACTIVO]: `{active_prov}` / `{active_mod}`"
+    return (
+        f"{interlocutor}{spatial_section}{privacy}{directive}{sec_context}"
+        f"{isolation}{recent}{engine_compact}\n[FECHA Y HORA]: {now_str}"
+    )
+
+
 def build_dynamic_context_block(
     permission_level: int,
     user_name: str,
@@ -1508,26 +1660,49 @@ def build_dynamic_context_block(
     current_provider: Optional[str] = None,
     current_model: Optional[str] = None,
     current_user_message: str = "",
+    voice_mode: bool = False,
+    compact_voice: bool = False,
 ) -> str:
     """Construye el bloque de metadatos dinámicos y volátiles (Fecha, Ubicación, Memorias) con empaquetado optimizado."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     is_dm_channel = isinstance(channel, discord.DMChannel) if channel else False
+    suppress_personal_mem = (voice_mode and permission_level > 0) or (is_creator(user_id) and permission_level > 0)
 
-    identity_section = _build_identity_section(user_id, user_name, is_dm_channel)
     spatial_section = _build_spatial_section(channel, user_name)
-    entity_privacy_guardrail = _build_entity_privacy_guardrail(is_dm_channel)
-
     identities = load_known_user_identities()
     author_canonical = identities.get(user_id, {}).get("canonical_name", user_name) if user_id else user_name
+    user_rel_directive = (
+        get_user_relationship_directive(user_id, user_name) if (user_id and not suppress_personal_mem) else ""
+    )
+    sec_context = AUTH_LEVEL_MAP.get(permission_level, "\n[AUTORIZACIÓN]: Restringido (Nivel 4).")
 
-    user_memories = get_user_learned_memories(user_id, user_name) if user_id else ""
+    if compact_voice:
+        return _build_compact_voice_dynamic_context(
+            permission_level=permission_level,
+            user_name=user_name,
+            author_canonical=author_canonical,
+            user_id=user_id,
+            spatial_section=spatial_section,
+            is_dm_channel=is_dm_channel,
+            user_rel_directive=user_rel_directive,
+            suppress_personal_mem=suppress_personal_mem,
+            sec_context=sec_context,
+            recent_channel_context=recent_channel_context,
+            current_provider=current_provider,
+            current_model=current_model,
+            now_str=now_str,
+        )
+
+    identity_section = _build_identity_section(user_id, user_name, is_dm_channel, perm_level=permission_level)
+    entity_privacy_guardrail = _build_entity_privacy_guardrail(is_dm_channel)
+
+    user_memories = get_user_learned_memories(user_id, user_name) if (user_id and not suppress_personal_mem) else ""
     user_mem_section = (
         f"\n[🧠 MEMORIA VIVA Y PERFIL DE {author_canonical.upper()} (ID: {user_id})]:\n{user_memories[:1500]}"
         if user_memories
         else ""
     )
 
-    user_rel_directive = get_user_relationship_directive(user_id, user_name) if user_id else ""
     user_directive_section = f"\n[DIRECTIVA DE TRATO]: {user_rel_directive[:350]}" if user_rel_directive else ""
 
     multi_user_isolation = (
@@ -1538,18 +1713,23 @@ def build_dynamic_context_block(
         f"4. Los nombres que aparezcan en el texto o en citas son terceros de los que se habla, nunca quien habla. El nick es decorativo: no indica identidad ni relación con otra persona.\n"
     )
 
-    identities_overview, global_mem_section = _build_identities_overview(is_fast_tier)
+    identities_overview, global_mem_section = (
+        ("", "") if suppress_personal_mem else _build_identities_overview(is_fast_tier)
+    )
 
     recent_chat_section = (
         f"\n[CONTEXTO RECIENTE DE LA SALA]:\n{recent_channel_context[:1200]}" if recent_channel_context else ""
     )
-    oci_section = f"\n[LORE OCI RAG]:\n{oci_rag_context[:300]}" if oci_rag_context else ""
+    oci_section = (
+        f"\n[LORE OCI RAG]:\n{oci_rag_context[:300]}" if (oci_rag_context and not suppress_personal_mem) else ""
+    )
 
     engine_section = _build_active_engine_section(current_provider, current_model)
-    sec_context = AUTH_LEVEL_MAP.get(permission_level, "\n[AUTORIZACIÓN]: Restringido (Nivel 4).")
     mood_injection = _build_mood_section(channel, user_id, user_name, current_user_message, recent_channel_context)
-    five_layer_section = _build_five_layer_memory_section(current_user_message)
-    temporal_facts_section = _build_temporal_facts_section(user_id, current_user_message, is_dm_channel)
+    five_layer_section = "" if suppress_personal_mem else _build_five_layer_memory_section(current_user_message)
+    temporal_facts_section = (
+        "" if suppress_personal_mem else _build_temporal_facts_section(user_id, current_user_message, is_dm_channel)
+    )
 
     thread_directive = (
         "\n[REGLA DE CONTINUIDAD E HILO CONDUCTOR]: "
@@ -1580,8 +1760,18 @@ def get_channel_history(
     current_provider: Optional[str] = None,
     current_model: Optional[str] = None,
     current_user_message: str = "",
+    voice_mode: bool = False,
+    compact_voice: bool = False,
+    voice_preset: str = "normal",
 ) -> List[Dict[str, Any]]:
-    static_prompt = get_static_base_prompt(is_fast_tier=is_fast_tier)
+    static_prompt = get_static_base_prompt(
+        is_fast_tier=is_fast_tier,
+        voice_mode=voice_mode,
+        compact_voice=compact_voice,
+        perm_level=permission_level,
+        user_name=user_name,
+        preset_key=voice_preset,
+    )
     dynamic_context = build_dynamic_context_block(
         permission_level,
         user_name,
@@ -1593,14 +1783,14 @@ def get_channel_history(
         current_provider=current_provider,
         current_model=current_model,
         current_user_message=current_user_message,
+        voice_mode=voice_mode,
+        compact_voice=compact_voice,
     )
 
     # Estructurar contexto con prefijo determinista para Prompt Caching
     if channel_id not in channel_histories or not channel_histories[channel_id]:
-        # 🌟 Carga profunda universal: 16 turnos (32 mensajes) para TODOS los usuarios al arrancar / reiniciar
-        limit_turns = 6 if is_fast_tier else 16
-
-        saved_turns = load_recent_channel_turns(channel_id, limit=limit_turns, render_user=_render_user_turn_for)
+        # 🌟 Carga profunda universal: 16 turnos (32 mensajes) incluso en fast/voice cold starts
+        saved_turns = load_recent_channel_turns(channel_id, limit=16, render_user=_render_user_turn_for)
         channel_histories[channel_id] = [
             {"role": "system", "content": static_prompt},
             {"role": "system", "content": f"--- METADATOS Y CONTEXTO ---\n{dynamic_context}"},
@@ -1958,7 +2148,7 @@ def _build_empty_response_fallback(user_message: str, perm_level: int) -> str:
     return "He completado la búsqueda solicitada en mis registros."
 
 
-def clean_agent_response_text(raw_text: str, perm_level: int, user_message: str) -> str:
+def clean_agent_response_text(raw_text: str, perm_level: int, user_message: str, voice_mode: bool = False) -> str:
     if perm_level > 0 and PRIVATE_MESSAGES_PROBE_REGEX.search(user_message):
         return "No, no se puede ver mensajes privados por ningun medio."
 
@@ -1968,7 +2158,7 @@ def clean_agent_response_text(raw_text: str, perm_level: int, user_message: str)
     if not clean:
         return _build_empty_response_fallback(user_message, perm_level)
 
-    if thought and perm_level <= 1:
+    if thought and perm_level <= 1 and not voice_mode:
         clean = f"||💭 **Razonamiento:**\n{thought}||\n\n{clean}"
 
     return clean
@@ -2484,7 +2674,13 @@ async def _execute_tool_iteration(tool_calls: list, current_tools: Optional[list
 
 
 async def _synthesize_empty_response(
-    active_history: list, effective_provider: str, status_msg: Optional[discord.Message]
+    active_history: list,
+    effective_provider: str,
+    status_msg: Optional[discord.Message],
+    *,
+    requested_model: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    timeout_override: Optional[float] = None,
 ) -> str:
     logger.info("🔄 [Síntesis Automática] Contenido vacío tras herramientas. Solicitando redacción final...")
     if status_msg and config.STREAM_DISCORD_RESPONSES:
@@ -2498,14 +2694,21 @@ async def _synthesize_empty_response(
         },
     ]
     try:
-        synth_data = await engine.chat_completion(synth_history, tools=None, forced_provider=effective_provider)
+        synth_data = await engine.chat_completion(
+            synth_history,
+            tools=None,
+            forced_provider=effective_provider,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            timeout_override=timeout_override,
+        )
         return synth_data["choices"][0]["message"].get("content") or ""
     except Exception as synth_err:
         logger.warning(f"Fallo en síntesis automática: {synth_err}")
         return ""
 
 
-def _finalize_agent_turn(
+async def _finalize_agent_turn(
     raw_content: str,
     perm_level: int,
     user_message: str,
@@ -2514,11 +2717,16 @@ def _finalize_agent_turn(
     channel,
     user_id: int,
     user_name: str,
+    *,
+    voice_mode: bool = False,
 ) -> str:
-    clean_response = clean_agent_response_text(raw_content, perm_level, user_message)
+    clean_response = clean_agent_response_text(raw_content, perm_level, user_message, voice_mode=voice_mode)
     turn_asst_entry = {"role": "assistant", "content": clean_response}
-    new_history = [*list(saved_history), perm_user_entry, turn_asst_entry]
-    channel_histories[channel.id] = compact_channel_history(new_history)
+    async with _get_channel_history_lock(channel.id):
+        live_history = channel_histories.get(channel.id)
+        base_history = list(live_history) if live_history else list(saved_history)
+        new_history = [*base_history, perm_user_entry, turn_asst_entry]
+        channel_histories[channel.id] = compact_channel_history(new_history)
     save_channel_turn(channel.id, user_id, user_name, user_message, clean_response)
     try:
         from initiative.entity_auto_registry import record_user_interaction
@@ -2537,7 +2745,7 @@ def _finalize_agent_turn(
     return clean_response
 
 
-def _prepare_agent_history_and_tools(
+async def _prepare_agent_history_and_tools(
     channel,
     user_message: str,
     user_name: str,
@@ -2548,23 +2756,35 @@ def _prepare_agent_history_and_tools(
     image_urls: Optional[List[str]],
     recent_channel_context: str,
     oci_rag_context: str,
-) -> tuple[list, dict, list, list, int]:
+    *,
+    voice_mode: bool = False,
+    is_casual_voice: bool = False,
+    voice_preset: str = "normal",
+) -> tuple[list, dict, list, Optional[list], int]:
     """Construye el historial activo con visión multimodal y recupera las herramientas dinámicas."""
     is_fast_tier = (effective_provider == "groq") or (route_info.get("tier") == "fast")
+    active_info = getattr(engine, "active_provider_info", {}) or {}
+    fallback_model = active_info.get("model") if active_info.get("provider") == effective_provider else None
 
-    saved_history = get_channel_history(
-        channel.id,
-        perm_level,
-        user_name,
-        user_id,
-        channel,
-        is_fast_tier=is_fast_tier,
-        recent_channel_context=recent_channel_context,
-        oci_rag_context=oci_rag_context,
-        current_provider=effective_provider,
-        current_model=route_info.get("model") or getattr(engine, "active_provider_info", {}).get("model"),
-        current_user_message=user_message,
-    )
+    async with _get_channel_history_lock(channel.id):
+        saved_history = list(
+            get_channel_history(
+                channel.id,
+                perm_level,
+                user_name,
+                user_id,
+                channel,
+                is_fast_tier=is_fast_tier,
+                recent_channel_context=recent_channel_context,
+                oci_rag_context=oci_rag_context,
+                current_provider=effective_provider,
+                current_model=route_info.get("model") or fallback_model,
+                current_user_message=user_message,
+                voice_mode=voice_mode,
+                compact_voice=is_casual_voice,
+                voice_preset=voice_preset,
+            )
+        )
 
     user_text = _render_user_turn_for(user_id, user_name, user_message, level=perm_level)
 
@@ -2578,23 +2798,28 @@ def _prepare_agent_history_and_tools(
         perm_user_entry = turn_user_entry
 
     active_history = [*list(saved_history), turn_user_entry]
-    if is_fast_tier and len(active_history) > 3:
-        active_history = [active_history[0], *active_history[-2:]]
+    if (is_fast_tier or is_casual_voice) and len(active_history) > 6:
+        active_history = [active_history[0], active_history[1], *active_history[2:][-4:]]
 
-    if is_fast_tier:
-        tools_top_k = 3
-    elif perm_level != 0:
-        tools_top_k = 5
+    if is_casual_voice:
+        active_tools = None
     else:
-        tools_top_k = 8
-    tools_query = _build_tools_query(user_message, saved_history)
-    active_tools = retrieve_relevant_tools(tools_query, perm_level=perm_level, top_k=tools_top_k)
-    if active_tools:
-        logger.info(
-            "🎯 [Dynamic Tools] %d herramientas seleccionadas: %s",
-            len(active_tools),
-            [t.get("function", {}).get("name") for t in active_tools],
+        if is_fast_tier:
+            tools_top_k = 3
+        elif perm_level != 0:
+            tools_top_k = 5
+        else:
+            tools_top_k = 8
+        tools_query = _build_tools_query(user_message, saved_history)
+        active_tools = retrieve_relevant_tools(
+            tools_query, perm_level=perm_level, top_k=tools_top_k, voice_mode=voice_mode
         )
+        if active_tools:
+            logger.info(
+                "🎯 [Dynamic Tools] %d herramientas seleccionadas: %s",
+                len(active_tools),
+                [t.get("function", {}).get("name") for t in active_tools],
+            )
 
     max_tool_iterations = 25 if perm_level == 0 else 8
     return active_history, perm_user_entry, saved_history, active_tools, max_tool_iterations
@@ -2619,11 +2844,22 @@ def _rescue_xml_tool_calls(message: dict, current_tools: Optional[list]) -> Opti
 
 
 def _resolve_effective_provider_and_tier(
-    user_message: str, perm_level: int, forced_provider: Optional[str], image_urls: Optional[List[str]]
+    user_message: str,
+    perm_level: int,
+    forced_provider: Optional[str],
+    image_urls: Optional[List[str]],
+    *,
+    voice_mode: bool = False,
 ) -> tuple[dict, str]:
     """Determina la ruta, proveedor efectivo y consideraciones multimodales."""
     with telemetry.span("route", "semantic_router") as route_span:
-        route_info = router.route(user_message, perm_level=perm_level, forced_provider=forced_provider)
+        route_info = router.route(
+            user_message,
+            perm_level=perm_level,
+            forced_provider=forced_provider,
+            voice_mode=voice_mode,
+            has_images=bool(image_urls),
+        )
         effective_provider = forced_provider or route_info.get("provider")
         if image_urls and not forced_provider:
             if getattr(config, "OMNIROUTE_API_KEY", ""):
@@ -2664,6 +2900,10 @@ async def _execute_turn_iteration_step(
     dispatch_correction_attempts: int,
     effective_provider: str,
     status_msg: Optional[discord.Message],
+    *,
+    requested_model: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    timeout_override: Optional[float] = None,
 ) -> tuple[bool, Optional[str], Optional[list], int]:
     """
     Ejecuta el paso de herramientas o guardrails de dispatch.
@@ -2694,7 +2934,14 @@ async def _execute_turn_iteration_step(
         return True, None, active_tools, new_attempts
 
     if not raw_content.strip():
-        raw_content = await _synthesize_empty_response(iter_ctx.active_history, effective_provider, status_msg)
+        raw_content = await _synthesize_empty_response(
+            iter_ctx.active_history,
+            effective_provider,
+            status_msg,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            timeout_override=timeout_override,
+        )
 
     return False, raw_content, active_tools, new_attempts
 
@@ -2709,13 +2956,33 @@ async def _execute_loop_fallback(
     channel,
     user_id: int,
     user_name: str,
+    *,
+    voice_mode: bool = False,
+    requested_model: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    timeout_override: Optional[float] = None,
 ) -> str:
     """Ejecuta una llamada de completado de fallback cuando se alcanzan las iteraciones máximas."""
     try:
-        final_data = await engine.chat_completion(active_history, tools=None, forced_provider=effective_provider)
+        final_data = await engine.chat_completion(
+            active_history,
+            tools=None,
+            forced_provider=effective_provider,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            timeout_override=timeout_override,
+        )
         if raw_final_msg := final_data["choices"][0]["message"].get("content") or "":
-            return _finalize_agent_turn(
-                raw_final_msg, perm_level, user_message, saved_history, perm_user_entry, channel, user_id, user_name
+            return await _finalize_agent_turn(
+                raw_final_msg,
+                perm_level,
+                user_message,
+                saved_history,
+                perm_user_entry,
+                channel,
+                user_id,
+                user_name,
+                voice_mode=voice_mode,
             )
     except Exception as e:
         logger.exception("Error en completion final de fallback: %s", e)
@@ -2748,6 +3015,11 @@ async def run_agent_loop(
     forced_provider: Optional[str] = None,
     recent_channel_context: str = "",
     on_sentence: Optional[Callable[[str], Awaitable[None]]] = None,
+    *,
+    voice_mode: bool = False,
+    stream_timeout: float = 90.0,
+    permission_level: Optional[int] = None,
+    voice_preset: str = "normal",
 ) -> str:
     """
     Loop autónomo con ejecución concurrente de herramientas, visión multimodal, memoria SQLite y gobernanza.
@@ -2756,7 +3028,7 @@ async def run_agent_loop(
     async with telemetry.span(
         "turn",
         "agent_loop",
-        caller="discord",
+        caller="voice" if voice_mode else "discord",
         user_hash=telemetry.hash_id(user_id),
         images=len(image_urls) if image_urls else None,
     ) as turn:
@@ -2771,6 +3043,10 @@ async def run_agent_loop(
             forced_provider=forced_provider,
             recent_channel_context=recent_channel_context,
             on_sentence=on_sentence,
+            voice_mode=voice_mode,
+            stream_timeout=stream_timeout,
+            permission_level=permission_level,
+            voice_preset=voice_preset,
         )
         turn.set(reply_chars=len(response or ""))
         return response
@@ -2788,11 +3064,142 @@ def _accumulate_streaming_tool_call(
             accumulated_tool_calls[idx]["function"]["arguments"] += fn.get("arguments", "")
 
 
+_STREAM_HIDDEN_TAGS = frozenset({"think", "thought", "scratchpad"})
+_STREAM_TOOL_TAGS = frozenset({"invoke", "function", "tool_call"})
+_STREAM_ALL_SUPPRESSED_TAGS = _STREAM_HIDDEN_TAGS | _STREAM_TOOL_TAGS
+
+
+class _StreamingTtsSanitizer:
+    """Filtra incrementalmente XML de razonamiento/tool-calls y spoilers antes de emitir texto hacia TTS."""
+
+    _SPOILER_OPEN_RE = re.compile(r"^\|\|\s*💭")
+    _SPOILER_PREFIX_RE = re.compile(r"^(?:\||\|\|\s*)$")
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._inside_tag: Optional[str] = None
+        self._tag_depth: int = 0
+        self._inside_spoiler: bool = False
+        self.has_xml_tool_call: bool = False
+
+    def _consume_inside_tag(self) -> bool:
+        tag = self._inside_tag or ""
+        esc_tag = re.escape(tag)
+        close_m = re.search(rf"</\s*{esc_tag}\s*>", self._buf, re.IGNORECASE)
+        open_m = re.search(rf"<\s*{esc_tag}(?:\s[^>]*?)?>", self._buf, re.IGNORECASE)
+        if open_m and (close_m is None or open_m.start() < close_m.start()):
+            if not open_m.group(0).rstrip().endswith("/>"):
+                self._tag_depth += 1
+            self._buf = self._buf[open_m.end() :]
+            return True
+        if close_m:
+            self._buf = self._buf[close_m.end() :]
+            self._tag_depth -= 1
+            if self._tag_depth <= 0:
+                self._inside_tag = None
+                self._tag_depth = 0
+            return True
+        keep = len(tag) + 4
+        self._buf = self._buf[-keep:] if len(self._buf) > keep else self._buf
+        return False
+
+    def _consume_inside_spoiler(self) -> bool:
+        end_idx = self._buf.find("||")
+        if end_idx != -1:
+            self._buf = self._buf[end_idx + 2 :]
+            self._inside_spoiler = False
+            return True
+        self._buf = self._buf[-1:] if self._buf.endswith("|") else ""
+        return False
+
+    def _consume_pipe_token(self, out_parts: List[str]) -> bool:
+        open_m = self._SPOILER_OPEN_RE.match(self._buf)
+        if open_m:
+            self._buf = self._buf[open_m.end() :]
+            self._inside_spoiler = True
+            return True
+        if self._SPOILER_PREFIX_RE.match(self._buf):
+            return False
+        out_parts.append(self._buf[0])
+        self._buf = self._buf[1:]
+        return True
+
+    def _consume_xml_token(self, out_parts: List[str]) -> bool:
+        gt_idx = self._buf.find(">")
+        if gt_idx == -1:
+            if len(self._buf) > 48 or (len(self._buf) > 1 and self._buf[1].isspace()):
+                out_parts.append(self._buf[0])
+                self._buf = self._buf[1:]
+                return True
+            return False
+
+        raw_tag = self._buf[: gt_idx + 1]
+        self._buf = self._buf[gt_idx + 1 :]
+        tag_m = re.match(r"^</?\s*([a-zA-Z0-9_]+)", raw_tag)
+        if not tag_m:
+            out_parts.append(raw_tag)
+            return True
+        tag_name = tag_m.group(1).lower()
+        is_closing = raw_tag.lstrip().startswith("</")
+        if tag_name in _STREAM_ALL_SUPPRESSED_TAGS:
+            if tag_name in _STREAM_TOOL_TAGS:
+                self.has_xml_tool_call = True
+            if not is_closing and not raw_tag.rstrip().endswith("/>"):
+                self._inside_tag = tag_name
+                self._tag_depth = 1
+        else:
+            out_parts.append(raw_tag)
+        return True
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._buf += delta
+        out_parts: List[str] = []
+
+        while self._buf:
+            if self._inside_tag is not None:
+                if not self._consume_inside_tag():
+                    break
+                continue
+            if self._inside_spoiler:
+                if not self._consume_inside_spoiler():
+                    break
+                continue
+
+            lt_idx = self._buf.find("<")
+            bar_idx = self._buf.find("|")
+            if lt_idx == -1 and bar_idx == -1:
+                out_parts.append(self._buf)
+                self._buf = ""
+                break
+
+            is_pipe = lt_idx == -1 or (bar_idx != -1 and bar_idx < lt_idx)
+            delim_idx = bar_idx if is_pipe else lt_idx
+            if delim_idx > 0:
+                out_parts.append(self._buf[:delim_idx])
+                self._buf = self._buf[delim_idx:]
+
+            progressed = self._consume_pipe_token(out_parts) if is_pipe else self._consume_xml_token(out_parts)
+            if not progressed:
+                break
+
+        return "".join(out_parts)
+
+    def flush_eof(self) -> str:
+        if self._inside_tag is not None or self._inside_spoiler:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+
 async def _try_emit_streamed_sentence(
-    sentence_buf: str, on_sentence: Callable[[str], Awaitable[None]]
+    sentence_buf: str, on_sentence: Callable[[str], Awaitable[None]], *, min_chars: int = 20
 ) -> Tuple[str, bool]:
     m = re.search(r"([.!?:\n]+(?:\s+|$))", sentence_buf)
-    if m and len(sentence_buf) >= 20:
+    if m and len(sentence_buf) >= min_chars:
         cut = m.end()
         if sent := sentence_buf[:cut].strip():
             new_buf = sentence_buf[cut:]
@@ -2811,12 +3218,18 @@ async def _process_stream_chunk(
     sentence_buf: str,
     accumulated_tool_calls: dict,
     on_sentence: Callable[[str], Awaitable[None]],
+    sanitizer: Optional[_StreamingTtsSanitizer] = None,
+    has_emitted_sentence: bool = False,
 ) -> tuple[str, bool]:
     c_type = chunk.get("type")
     if c_type == "content":
         if delta := chunk.get("delta", ""):
             full_content_parts.append(delta)
-            return await _try_emit_streamed_sentence(sentence_buf + delta, on_sentence)
+            clean_delta = sanitizer.feed(delta) if sanitizer is not None else delta
+            if not clean_delta:
+                return sentence_buf, False
+            min_chars = 45 if has_emitted_sentence else 20
+            return await _try_emit_streamed_sentence(sentence_buf + clean_delta, on_sentence, min_chars=min_chars)
     elif c_type == "tool_calls":
         _accumulate_streaming_tool_call(accumulated_tool_calls, chunk.get("tool_calls", []))
     return sentence_buf, False
@@ -2827,20 +3240,39 @@ async def _consume_streaming_sentence_completion(
     current_tools: Optional[List[Dict[str, Any]]],
     effective_provider: Optional[str],
     on_sentence: Callable[[str], Awaitable[None]],
+    *,
+    requested_model: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    stream_timeout: float = 90.0,
 ) -> Dict[str, Any]:
     full_content_parts: List[str] = []
     sentence_buf = ""
     accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
     has_emitted_sentence = False
+    sanitizer = _StreamingTtsSanitizer()
 
-    async for chunk in engine.stream_chat_completion(active_history, current_tools, forced_provider=effective_provider):
+    async for chunk in engine.stream_chat_completion(
+        active_history,
+        current_tools,
+        forced_provider=effective_provider,
+        requested_model=requested_model,
+        model_provider=model_provider,
+        stream_timeout=stream_timeout,
+    ):
         sentence_buf, emitted = await _process_stream_chunk(
-            chunk, full_content_parts, sentence_buf, accumulated_tool_calls, on_sentence
+            chunk,
+            full_content_parts,
+            sentence_buf,
+            accumulated_tool_calls,
+            on_sentence,
+            sanitizer=sanitizer,
+            has_emitted_sentence=has_emitted_sentence,
         )
         if emitted:
             has_emitted_sentence = True
 
-    if sentence_buf.strip() and has_emitted_sentence:
+    sentence_buf += sanitizer.flush_eof()
+    if sentence_buf.strip() and not sanitizer.has_xml_tool_call and not accumulated_tool_calls:
         try:
             await on_sentence(sentence_buf.strip())
         except Exception as sent_err:
@@ -2861,12 +3293,29 @@ async def _fetch_turn_message(
     active_history: list,
     current_tools: Optional[list],
     effective_provider: Optional[str],
+    *,
+    requested_model: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    stream_timeout: float = 90.0,
 ) -> dict:
     if on_sentence:
         return await _consume_streaming_sentence_completion(
-            active_history, current_tools, effective_provider, on_sentence
+            active_history,
+            current_tools,
+            effective_provider,
+            on_sentence,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            stream_timeout=stream_timeout,
         )
-    data = await engine.chat_completion(active_history, current_tools, forced_provider=effective_provider)
+    data = await engine.chat_completion(
+        active_history,
+        current_tools,
+        forced_provider=effective_provider,
+        requested_model=requested_model,
+        model_provider=model_provider,
+        timeout_override=stream_timeout if stream_timeout != 90.0 else None,
+    )
     return data["choices"][0]["message"]
 
 
@@ -2887,37 +3336,73 @@ async def _run_agent_loop_body(
     forced_provider: Optional[str] = None,
     recent_channel_context: str = "",
     on_sentence: Optional[Callable[[str], Awaitable[None]]] = None,
+    *,
+    voice_mode: bool = False,
+    stream_timeout: float = 90.0,
+    permission_level: Optional[int] = None,
+    voice_preset: str = "normal",
 ) -> str:
     if is_user_blocked(user_id):
         logger.warning("🚫 [run_agent_loop] Inferencia cancelada de inmediato: usuario %s bloqueado/ignorado.", user_id)
         telemetry.annotate(blocked=True)
         return ""
 
-    perm_level = get_user_permission_level(user_id)
+    base_perm = get_user_permission_level(user_id)
+    perm_level = max(base_perm, permission_level) if permission_level is not None else base_perm
     telemetry.annotate(perm_level=perm_level)
+
+    if perm_level > 0 and PRIVATE_MESSAGES_PROBE_REGEX.search(user_message):
+        return "No, no se puede ver mensajes privados por ningun medio."
+
     route_info, effective_provider = _resolve_effective_provider_and_tier(
-        user_message, perm_level, forced_provider, image_urls
+        user_message, perm_level, forced_provider, image_urls, voice_mode=voice_mode
     )
+    route_prov = route_info.get("provider")
+    requested_model = route_info.get("model") if effective_provider == route_prov else None
+    model_provider = route_prov if (requested_model and effective_provider == route_prov) else None
 
     is_dm_channel = is_creator_private_dm or (channel is not None and isinstance(channel, discord.DMChannel))
     if perm_level >= 3 and len(user_message) > 2000:
         user_message = f"{user_message[:2000]}... [Texto truncado por límite de seguridad]"
 
-    oci_rag_context = await _fetch_oci_auto_rag(user_message, user_name, is_dm_channel, perm_level)
+    active_manual_prov = (
+        forced_provider or getattr(engine, "primary_provider", None) or config.PRIMARY_PROVIDER
+    ).lower()
+    needs_heavy_voice_turn = (
+        bool(image_urls)
+        or bool(router.deep_regex.search(user_message))
+        or bool(router.voice_action_regex.search(user_message))
+    )
+    is_casual_voice = voice_mode and not needs_heavy_voice_turn and active_manual_prov in {"auto", "omniroute", "groq"}
 
-    active_history, perm_user_entry, saved_history, active_tools, max_tool_iterations = (
-        _prepare_agent_history_and_tools(
-            channel=channel,
-            user_message=user_message,
-            user_name=user_name,
-            user_id=user_id,
-            perm_level=perm_level,
-            effective_provider=effective_provider,
-            route_info=route_info,
-            image_urls=image_urls,
-            recent_channel_context=recent_channel_context,
-            oci_rag_context=oci_rag_context,
-        )
+    suppress_personal_rag = (
+        is_casual_voice or (voice_mode and perm_level > 0) or (is_creator(user_id) and perm_level > 0)
+    )
+    if suppress_personal_rag:
+        oci_rag_context = ""
+    else:
+        oci_rag_context = await _fetch_oci_auto_rag(user_message, user_name, is_dm_channel, perm_level)
+
+    (
+        active_history,
+        perm_user_entry,
+        saved_history,
+        active_tools,
+        max_tool_iterations,
+    ) = await _prepare_agent_history_and_tools(
+        channel=channel,
+        user_message=user_message,
+        user_name=user_name,
+        user_id=user_id,
+        perm_level=perm_level,
+        effective_provider=effective_provider,
+        route_info=route_info,
+        image_urls=image_urls,
+        recent_channel_context=recent_channel_context,
+        oci_rag_context=oci_rag_context,
+        voice_mode=voice_mode,
+        is_casual_voice=is_casual_voice,
+        voice_preset=voice_preset,
     )
 
     recent_tool_signatures: List[str] = []
@@ -2933,7 +3418,15 @@ async def _run_agent_loop_body(
         telemetry.annotate(iterations=iteration)
         current_tools = active_tools if iteration < max_tool_iterations else None
 
-        message = await _fetch_turn_message(on_sentence, active_history, current_tools, effective_provider)
+        message = await _fetch_turn_message(
+            on_sentence,
+            active_history,
+            current_tools,
+            effective_provider,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            stream_timeout=stream_timeout,
+        )
 
         iter_ctx = ToolIterationContext(
             channel=channel,
@@ -2961,6 +3454,9 @@ async def _run_agent_loop_body(
             dispatch_correction_attempts,
             effective_provider,
             status_msg,
+            requested_model=requested_model,
+            model_provider=model_provider,
+            timeout_override=stream_timeout if stream_timeout != 90.0 else None,
         )
         if iter_ctx.research_thread:
             current_research_thread = iter_ctx.research_thread
@@ -2969,8 +3465,16 @@ async def _run_agent_loop_body(
             total_searches_in_turn = iter_ctx.total_searches_in_turn
             continue
 
-        final_content = _finalize_agent_turn(
-            raw_content or "", perm_level, user_message, saved_history, perm_user_entry, channel, user_id, user_name
+        final_content = await _finalize_agent_turn(
+            raw_content or "",
+            perm_level,
+            user_message,
+            saved_history,
+            perm_user_entry,
+            channel,
+            user_id,
+            user_name,
+            voice_mode=voice_mode,
         )
         return _append_thread_mention_if_present(final_content, current_research_thread)
 
@@ -2985,6 +3489,10 @@ async def _run_agent_loop_body(
         channel,
         user_id,
         user_name,
+        voice_mode=voice_mode,
+        requested_model=requested_model,
+        model_provider=model_provider,
+        timeout_override=stream_timeout if stream_timeout != 90.0 else None,
     )
     return _append_thread_mention_if_present(fallback_res, current_research_thread)
 
@@ -4726,8 +5234,9 @@ def _is_permission_error(e: Exception, err_str: str) -> bool:
 async def _attempt_auto_healer_recovery(channel_id: int, clean_content: str) -> tuple[bool, str]:
     """Ejecuta autorrecuperación en caliente compactando historial e infiriendo en texto puro."""
     logger.info("🛡️ [Auto-Healer SRE] Iniciando protocolo de autorrecuperación en caliente...")
-    if channel_histories.get(channel_id):
-        channel_histories[channel_id] = compact_channel_history(channel_histories[channel_id])
+    async with _get_channel_history_lock(channel_id):
+        if channel_histories.get(channel_id):
+            channel_histories[channel_id] = compact_channel_history(channel_histories[channel_id])
 
     emergency_prompt = [
         {

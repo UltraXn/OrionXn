@@ -33,6 +33,8 @@ dependencies = [
     "notebooklm-py>=0.8.6",
     "websockets>=12.0",
     "pyyaml>=6.0.1",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.17.0",
     "orion-harness @ git+https://github.com/UltraXn/orion-harness.git",
 ]
 
@@ -182,7 +184,7 @@ ignore = [
 "scripts/*" = ["S108", "S605", "S202", "E402", "F401", "F841", "E741", "RUF013", "UP038", "PIE810", "C414", "RUF005", "UP022", "RUF100", "S310", "S324"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["config", "inference", "tools", "orion_tools", "cogs", "scripts", "views", "navigator", "compactor", "deals", "reviewer", "mood_engine", "memory_engine", "deadman_sentinel"]
+known-first-party = ["config", "inference", "tools", "orion_tools", "cogs", "scripts", "views", "navigator", "compactor", "deals", "reviewer", "mood_engine", "memory_engine", "deadman_sentinel", "voice_engine"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -231,6 +233,7 @@ source = [
     "compactor",
     "research",
     "orion_cloud_worker",
+    "voice_engine",
 ]
 dynamic_context = "test_function"
 
