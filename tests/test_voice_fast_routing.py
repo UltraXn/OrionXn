@@ -50,7 +50,7 @@ def test_voice_engine_defaults_and_semantic_routing(monkeypatch):
 
     assert config.VOICE_ENGINE_DEFAULT == "classic"
     assert reloaded["engine"] == "classic"
-    assert getattr(config, "VOICE_FAST_MODEL", "") == "llama-3.3-70b-versatile"
+    assert getattr(config, "VOICE_FAST_MODEL", "") == "openai/gpt-oss-20b"
 
     bot = MagicMock()
     mgr = GuildVoiceManager(guild_id=12345, bot=bot)
@@ -289,7 +289,7 @@ async def test_build_openai_payload_temperature_and_groq_caps():
         provider="groq",
         base_url="https://api.groq.com/openai/v1",
         api_key="gsk-test",
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": "hola"}],
         tools=None,
         temperature=0.0,
@@ -299,6 +299,39 @@ async def test_build_openai_payload_temperature_and_groq_caps():
     assert payload_groq["temperature"] == 0.0
     assert payload_groq["max_tokens"] <= 4096
     assert payload_groq["stream"] is True
+    assert payload_groq["reasoning_effort"] == "low"
+
+    _, _, payload_groq_qwen = inference._build_openai_payload(
+        provider="groq",
+        base_url="https://api.groq.com/openai/v1",
+        api_key="gsk-test",
+        model="qwen/qwen3.8-27b",
+        messages=[{"role": "user", "content": "hola"}],
+        tools=None,
+        temperature=0.2,
+        max_tokens=1024,
+        stream=True,
+    )
+    assert "reasoning_effort" not in payload_groq_qwen
+
+    # Streaming con Groq gpt-oss no debe fugar el campo delta["reasoning"] a content
+    acc_tools: dict = {}
+    deltas_only_reasoning, in_think, chars_r = inference._process_stream_chunk_deltas(
+        {"choices": [{"delta": {"reasoning": "pensamiento interno oculto", "content": None}}]},
+        False,
+        acc_tools,
+    )
+    assert deltas_only_reasoning == []
+    assert chars_r == 0
+    assert in_think is False
+
+    deltas_mixed, in_think, chars_m = inference._process_stream_chunk_deltas(
+        {"choices": [{"delta": {"reasoning": "paso 2", "content": "Hola!"}}]},
+        False,
+        acc_tools,
+    )
+    assert deltas_mixed == [{"type": "content", "delta": "Hola!"}]
+    assert chars_m == 5
 
     _, _, payload_claude = inference._build_openai_payload(
         provider="claude",

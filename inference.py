@@ -214,7 +214,7 @@ class SemanticRouter:
             return {
                 "tier": "fast",
                 "provider": "groq",
-                "model": getattr(config, "VOICE_FAST_MODEL", "llama-3.3-70b-versatile"),
+                "model": getattr(config, "VOICE_FAST_MODEL", "openai/gpt-oss-20b"),
                 "reason": "Turno conversacional de voz -> Groq Tier Rápido.",
             }
 
@@ -682,6 +682,9 @@ def _build_openai_payload(
 
     if "openrouter.ai" in base_url or "claude" in model.lower() or "anthropic" in model.lower():
         payload["cache_control"] = {"type": "ephemeral"}
+
+    if provider == "groq" and model.lower().startswith("openai/gpt-oss-"):
+        payload["reasoning_effort"] = "low"
 
     return url, headers, payload
 
