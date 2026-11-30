@@ -628,9 +628,17 @@ class UserSpeechAudioSink(voice_recv.AudioSink if voice_recv else object):
                 task.add_done_callback(self._speech_tasks.discard)
 
     async def _silence_watcher_loop(self):
+        last_watchdog_ts = time.monotonic()
         while self.is_running:
             await asyncio.sleep(0.05)  # Sondeo ultrarrápido a 50ms para respuesta instantánea
             await self._poll_silence_once()
+            now_mono = time.monotonic()
+            if now_mono - last_watchdog_ts >= 2.0:
+                last_watchdog_ts = now_mono
+                ensure_fn = getattr(self.manager, "ensure_voice_listener_alive", None)
+                if callable(ensure_fn):
+                    with contextlib.suppress(Exception):
+                        ensure_fn(reason="periodic_watchdog")
 
 
 def _elapsed_ms(end: Optional[float], start: Optional[float]) -> int:
@@ -908,6 +916,7 @@ class GuildVoiceManager:
         self._active_turn_task: Optional[asyncio.Task[Any]] = None
         self._turn_abort_callbacks: Dict[int, Callable[[str], None]] = {}
         self._current_playback_done_event: Optional[asyncio.Event] = None
+        self._tearing_down: bool = False
         self.active_text_channel: Optional[discord.abc.Messageable] = None
         self.recent_image_messages: List[Tuple[float, discord.Message]] = []
 
@@ -1412,6 +1421,39 @@ class GuildVoiceManager:
         self.voice_pitch = cfg["pitch"]
         return True
 
+    def ensure_voice_listener_alive(self, *, reason: str = "watchdog") -> bool:
+        """Recupera automáticamente voice_recv si el listener/PacketRouter cayó mientras la escucha sigue activa."""
+        if not self.is_listening or self._tearing_down or not voice_recv:
+            return False
+        guild = self.bot.get_guild(self.guild_id)
+        vc = getattr(guild, "voice_client", None) if guild else None
+        if vc is None or not vc.is_connected() or not hasattr(vc, "listen"):
+            return False
+
+        vc_listening = bool(hasattr(vc, "is_listening") and vc.is_listening())
+        reader = getattr(vc, "_reader", None)
+        router = getattr(reader, "packet_router", None) if reader is not None else None
+        router_dead = router is not None and hasattr(router, "is_alive") and not router.is_alive()
+        sink_dead = self.sink is None or not self.sink.is_running
+
+        if vc_listening and not router_dead and not sink_dead:
+            return False
+
+        logger.warning(
+            f"🩹 [Voice Watchdog] Listener voice_recv inactivo en guild {self.guild_id} "
+            f"(reason={reason}, vc_listening={vc_listening}, router_dead={router_dead}, sink_dead={sink_dead}). "
+            "Re-adjuntando escucha..."
+        )
+        if (vc_listening or router_dead) and hasattr(vc, "stop_listening"):
+            with contextlib.suppress(Exception):
+                vc.stop_listening()
+
+        if self.sink is None or not self.sink.is_running:
+            self.sink = UserSpeechAudioSink(self)
+        vc.listen(self.sink)
+        self.sink.start_watcher()
+        return True
+
     async def start_worker(self):
         if self.current_task and not self.current_task.done():
             return
@@ -1503,6 +1545,9 @@ class GuildVoiceManager:
                 if item.turn_id == self._active_turn_id and aborted_reason is None:
                     self.last_playback_stop_time = time.time()
                 await self._cleanup_queue_item_resources(item, audio_source=audio_source, abort_reason=aborted_reason)
+                if aborted_reason is None:
+                    with contextlib.suppress(Exception):
+                        self.ensure_voice_listener_alive(reason="post_playback")
                 self.queue.task_done()
 
     def _resolve_tts_voice_params(
@@ -1811,9 +1856,12 @@ class GuildVoiceManager:
         wake_match = re.search(r"\b(orion|orión|hermes|orionxn|bot)\b", clean_prompt, re.IGNORECASE)
         if wake_match:
             stripped = re.sub(
-                r"^(orion|orión|hermes|orionxn|bot)[,\s:]*", "", clean_prompt, flags=re.IGNORECASE
+                r"^[¡¿\s]*(?:orion|orión|hermes|orionxn|bot)[,\s:.\-!?¡¿]*",
+                "",
+                clean_prompt,
+                flags=re.IGNORECASE,
             ).strip()
-            if stripped:
+            if stripped and re.search(r"[^\W_]", stripped):
                 target_prompt = stripped
         elif self.listen_mode == "wake_word":
             logger.info(
@@ -1922,32 +1970,36 @@ class GuildVoiceManager:
         cancel_worker: bool = True,
         vc_override: Any = None,
     ) -> None:
-        self.stop_live_session()
-        self.pending_speaker_turns.clear()
-        self._abort_audio_pipeline(abort_reason="teardown")
+        self._tearing_down = True
+        try:
+            self.stop_live_session()
+            self.pending_speaker_turns.clear()
+            self._abort_audio_pipeline(abort_reason="teardown")
 
-        running_task = None
-        with contextlib.suppress(RuntimeError):
-            running_task = asyncio.current_task()
+            running_task = None
+            with contextlib.suppress(RuntimeError):
+                running_task = asyncio.current_task()
 
-        if stop_sink and self.sink:
-            for st in list(getattr(self.sink, "_speech_tasks", ())):
-                if not st.done() and st is not running_task:
-                    st.cancel()
-            self.sink.stop()
+            if stop_sink and self.sink:
+                for st in list(getattr(self.sink, "_speech_tasks", ())):
+                    if not st.done() and st is not running_task:
+                        st.cancel()
+                self.sink.stop()
 
-        if cancel_worker and self.current_task and not self.current_task.done():
-            if self.current_task is not running_task:
-                self.current_task.cancel()
+            if cancel_worker and self.current_task and not self.current_task.done():
+                if self.current_task is not running_task:
+                    self.current_task.cancel()
 
-        guild = self.bot.get_guild(self.guild_id)
-        vc = vc_override or (guild.voice_client if guild else None)
-        if vc:
-            with contextlib.suppress(Exception):
-                vc.stop()
-            if disconnect:
+            guild = self.bot.get_guild(self.guild_id)
+            vc = vc_override or (guild.voice_client if guild else None)
+            if vc:
                 with contextlib.suppress(Exception):
-                    await vc.disconnect(force=True)
+                    vc.stop()
+                if disconnect:
+                    with contextlib.suppress(Exception):
+                        await vc.disconnect(force=True)
+        finally:
+            self._tearing_down = False
 
     @staticmethod
     def _consolidate_speech_batch(batch: list, clean_prompt: str) -> dict:

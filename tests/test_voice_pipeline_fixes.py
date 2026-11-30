@@ -655,3 +655,94 @@ async def test_voice_turn_span_closes_once_on_dedup_leave_empty_worker_abort_and
     finally:
         if mgr.current_task and not mgr.current_task.done():
             mgr.current_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_voice_listener_watchdog_recovers_dropped_listener_and_dead_router():
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    mgr = GuildVoiceManager(guild_id=777, bot=bot)
+    mgr.is_listening = True
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.is_listening.return_value = False
+    vc._reader = None
+    guild = MagicMock()
+    guild.voice_client = vc
+    bot.get_guild.return_value = guild
+
+    with patch("cogs.voice.voice_recv", object()):
+        # Caso 1: vc.is_listening() == False -> watchdog re-adjunta sink
+        recovered = mgr.ensure_voice_listener_alive(reason="post_playback")
+        assert recovered is True
+        assert mgr.sink is not None and mgr.sink.is_running is True
+        vc.listen.assert_called_once_with(mgr.sink)
+
+        # Caso 2: listener sano y router vivo -> no hace nada
+        vc.listen.reset_mock()
+        vc.stop_listening.reset_mock()
+        vc.is_listening.return_value = True
+        alive_router = MagicMock()
+        alive_router.is_alive.return_value = True
+        vc._reader = SimpleNamespace(packet_router=alive_router)
+        assert mgr.ensure_voice_listener_alive(reason="periodic_watchdog") is False
+        vc.listen.assert_not_called()
+
+        # Caso 3: vc.is_listening() sigue True pero PacketRouter murió -> stop_listening + listen
+        dead_router = MagicMock()
+        dead_router.is_alive.return_value = False
+        vc._reader = SimpleNamespace(packet_router=dead_router)
+        recovered_router = mgr.ensure_voice_listener_alive(reason="periodic_watchdog")
+        assert recovered_router is True
+        vc.stop_listening.assert_called_once()
+        vc.listen.assert_called_once_with(mgr.sink)
+
+        # Caso 4: escucha desactivada manualmente -> no re-adjunta
+        vc.listen.reset_mock()
+        mgr.is_listening = False
+        vc.is_listening.return_value = False
+        assert mgr.ensure_voice_listener_alive(reason="periodic_watchdog") is False
+        vc.listen.assert_not_called()
+
+    if mgr.sink:
+        mgr.sink.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transcript", "expected_target"),
+    [
+        ("Orión.", "Orión."),
+        ("¡Orión!", "¡Orión!"),
+        ("Orión... ?", "Orión... ?"),
+        ("Orión, ¿?", "Orión, ¿?"),
+        ("Orión. ¿Qué hora es?", "Qué hora es?"),
+        ("Orion, dime el clima", "dime el clima"),
+    ],
+)
+async def test_wake_word_never_leaves_bare_punctuation_as_target_prompt(transcript, expected_target):
+    from cogs.voice import GuildVoiceManager
+
+    bot = MagicMock()
+    bot.loop = asyncio.get_running_loop()
+    mgr = GuildVoiceManager(guild_id=778, bot=bot)
+    mgr.listen_mode = "wake_word"
+
+    member = MagicMock(spec=discord.Member)
+    member.id = 42
+    member.display_name = "Nero"
+
+    with (
+        patch("cogs.voice.pcm_to_wav", return_value=(b"RIFF", 600)),
+        patch("cogs.voice.transcribe_speech_audio", new=AsyncMock(return_value=transcript)),
+    ):
+        res = await mgr._validate_user_speech(member, b"\x01\x02" * 500)
+
+    assert res is not None
+    clean_prompt, target_prompt = res
+    assert clean_prompt == transcript
+    assert target_prompt == expected_target
+    assert target_prompt != "."
