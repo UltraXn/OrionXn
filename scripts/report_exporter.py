@@ -374,7 +374,7 @@ def generate_osint_html_report(data: Dict[str, Any], output_path: Optional[str] 
     html = html.replace("{{VERDICT_BG}}", verdict_bg)
     html = html.replace("{{VERDICT_GLOW}}", verdict_glow)
     html = html.replace("{{SCORE_COLOR}}", score_color)
-    html = html.replace("{{TARGET}}", f"OCI Host ({data.get('oci_ip', os.getenv("OCI_IP", ""))})")
+    html = html.replace("{{TARGET}}", f"OCI Host ({data.get('oci_ip', os.getenv('OCI_IP', ''))})")
     html = html.replace("{{SCORE}}", f"{score}/100")
     html = html.replace("{{ELAPSED}}", str(data.get("elapsed_seconds", 0)))
     html = html.replace("{{TIMESTAMP}}", data.get("timestamp", datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")))
